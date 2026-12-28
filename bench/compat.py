@@ -92,6 +92,13 @@ def check(folder):
     run('export', film, project, fail=True)
     (project / 'node_modules').symlink_to(ROOT / 'bench/node_modules', target_is_directory=True)
     check_partial_render(project, native)
+    invalid = json.loads(film.read_text())
+    invalid['series'] = 'x' * 51
+    result = subprocess.run([
+        ROOT / 'bloodmotion', 'render', project / 'index.jsx', 'Bloodmotion', browser,
+        '--native', '--props', json.dumps({'film': invalid}),
+    ], capture_output=True)
+    assert result.returncode == 2, result.stderr
     run(film, native)
     run('render', project / 'index.jsx', 'Bloodmotion', browser, '--native')
     assert native.read_bytes() == browser.read_bytes()

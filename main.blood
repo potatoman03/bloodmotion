@@ -198,12 +198,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             }
         }
         let count = provide { Bridge } { Bridge.launch(std.json.encode(args), native_render) }
-        if count < 0 {
-            if count == -1 {
-                std.sys.Stdio.eprintln("Cannot start the Remotion bridge or read its plan. Check bridge/, Node.js and temporary storage.")
-            }
+        if count == -1 {
+            std.sys.Stdio.eprintln("Cannot start the Remotion bridge or read its plan. Check bridge/, Node.js and temporary storage.")
             return 1
         }
+        if count < -1 { return (-1 - count).to_u8() }
         if count == 0 { return 0 }
         provide { Canvas } { return render_stream(count.to_u64(), std.path.normalize(args[3])) }
     }

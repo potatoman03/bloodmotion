@@ -248,7 +248,9 @@ static int collect_plan(int fd, char *script, char *args) {
     int status;
     while (waitpid(child, &status, 0) < 0)
         if (errno != EINTR) return -1;
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) return -2;
+    // Reserve -1 for bridge setup errors and encode child failures below it.
+    if (!WIFEXITED(status)) return -2;
+    if (WEXITSTATUS(status)) return -1 - WEXITSTATUS(status);
     if (lseek(fd, 0, SEEK_END) == 0) return 0;
     if (lseek(fd, 0, SEEK_SET) < 0) return -1;
     uint32_t count;
