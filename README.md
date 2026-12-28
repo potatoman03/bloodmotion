@@ -2,7 +2,7 @@
 
 [Download v0.2.0 for Linux x86-64](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-linux-x86_64-v0.2.0.zip) · [Launch video](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-launch.mp4)
 
-**Five minutes of 4K60 in 2 min 21 s.** The native renderer exported 18,000 frames of animated charts with 90.2 MiB sampled peak process-tree memory on an 8-vCPU Linux VM. [Reproduce the stress test](#five-minute-4k-stress-test)
+**Five minutes of 4K60 in 2 min 8 s.** The native renderer exported 18,000 frames of animated charts with 90.1 MiB sampled peak process-tree memory on an 8-vCPU Linux VM. [Reproduce the stress test](#five-minute-4k-stress-test)
 
 Render existing Remotion projects, move clips between projects or turn a JSON timeline into a silent 1280 × 720, 30 fps H.264 MP4. The Linux x86-64 executable includes the font, video encoder and muxer. It uses the system C and math libraries. Tested on Ubuntu 22.04 with an x86-64-v3 CPU.
 
@@ -44,7 +44,7 @@ Frame numbers start at zero. Ranges include both endpoints. Stills default to fr
 - **Projects and timing.** Local JS, JSX, TS and TSX imports, synchronous React components, `registerRoot`, `Folder`, `Composition`, `Still`, default props, `calculateMetadata`, `useCurrentFrame`, `useVideoConfig`, `spring`, `interpolate`, `Sequence`, `Series`, `Loop` and `Freeze`. Sequences support offsets, trims, loops and playback rates. The Hello World starter uses the supported `Interactive.Div`, `Interactive.H1` and `Interactive.withSchema` wrappers.
 - **Layout.** Use `AbsoluteFill` and absolute positioning, pixel or percentage lengths, simple centering, opacity, rounded corners, solid colors, two-stop linear gradients, translation, rotation and uniform scaling. Imported CSS needs `postcss` in the project and supports simple class selectors with inline overrides.
 - **Graphics.** Plain single-line ASCII text uses embedded Geist. Styled text, system fonts, transformed boxes and SVG use the system's librsvg 2.46+ and Cairo (Ubuntu package `librsvg2-2`). SVG supports common primitives, paths, groups, gradients and text. Font availability, spacing, antialiasing and blending affect fidelity.
-- **Media.** Install FFmpeg with ffprobe for local media and FFmpeg for stills. Use local imports or `staticFile` for `Img`, `Audio`, `Video`, `Html5Audio`, `Html5Video` and `OffthreadVideo`. The adapter also handles basic `Audio` and `Video` imports from `@remotion/media`. Use even display dimensions up to 4096, `contain`, `cover` or `fill`, integer trims, normal playback speed and constant volume. Match video spans to the available footage. Native mode allows eight visual spans and 64 total media spans. Separate appearances, resizes or cuts can create additional spans. Audio mixes to stereo AAC at 48 kHz.
+- **Media.** Install FFmpeg with ffprobe for local media and FFmpeg for stills. Use local imports or `staticFile` for `Img`, `Audio`, `Video`, `Html5Audio`, `Html5Video` and `OffthreadVideo`. The adapter also handles basic `Audio` and `Video` imports from `@remotion/media`. Use even display dimensions up to 4096, `contain`, `cover` or `fill`, integer trims, normal playback speed and constant volume. Match video spans to the available footage. Native mode supports eight simultaneous visual layers and 64 total media spans. Separate appearances, resizes or cuts can create additional spans. Sequential clips share decoder pipes and frame buffers. For adjacent small video clips up to 720p by area, a second decoder can prepare the next cut while the first is encoding. Audio mixes to stereo AAC at 48 kHz.
 - **Resources.** Native compositions support even dimensions from 16 to 4096 on each axis, 1–120 integer fps and up to 18,000 frames. Node writes batches of 32 frame plans to an anonymous temporary file under the system temp directory. Disk usage grows with drawing commands. For ordinary graphics Node exits before x264 starts. Media renders keep Node active while FFmpeg streams decoded frames directly to the native process. Stills use a single raw I420 frame for TSX or a one-frame encode for exported JSON timelines.
 
 Use a browser path for normal document flow, complex selectors, DOM effects, remote media and unsupported APIs. Native mode reports many unsupported constructs. React server rendering can silently omit browser behavior, so check a representative frame before a long export.
@@ -141,11 +141,12 @@ The measurements were collected before the project was renamed to Bloodmotion. T
 
 ## Remotion project benchmarks
 
-Run each command from the repository root after installing the dependencies above. The default fixture generates a local MP4, PNG and WAV and combines them with CSS, a rotated video layer, vector animation and text. The tracks fixture tests timed sound, motion, frame ranges, muting and a corrupted asset.
+Run each command from the repository root after installing the dependencies above. The default fixture generates a local MP4, PNG and WAV and combines them with CSS, a rotated video layer, vector animation and text. The tracks fixture tests timed sound, motion, portrait orientation, frame ranges, muting and a corrupted asset. Cuts uses twelve sequential clips at alternating sizes with a continuous image overlay.
 
 ```sh
 python3 bench/compare.py --native
 python3 bench/compare.py --native --tracks
+python3 bench/compare.py --native --cuts
 python3 bench/compare.py --native --entry bench/fixture/timing.tsx --id Timing
 python3 bench/compare.py --native --entry bench/fixture/vector.tsx --id Vector
 python3 bench/compare.py --native --entry ../template-helloworld/src/index.ts --id HelloWorld
@@ -153,15 +154,16 @@ python3 bench/compare.py --native --entry ../template-helloworld/src/index.ts --
 
 Omit `--native` to compare only the browser paths. The last example requires a separate [Hello World project](https://github.com/remotion-dev/template-helloworld) with dependencies installed. Each command overwrites `build/comparison.json` with timings, process-tree PSS, stream metadata, decoded hashes and native video SSIM. The script runs one warm-up followed by three trials per mode, reversing the order each trial. It compares decoded video and audio hashes between the two browser paths. Native video uses a different rasterizer and encoder. The audio fixtures check decoded tone frequency, level and timing with tolerance for AAC padding.
 
-Medians on the 8-vCPU Linux VM, with 50 ms between process-tree PSS samples. HelloWorld used Remotion 4.0.551 and the other fixtures used 4.0.550. The two browser paths used concurrency four, CRF 18 and the veryfast preset. All five pairs had identical decoded video hashes and both media projects also had matching decoded audio hashes. The final column compares native frames to the Remotion CLI, with 1.0 indicating identical images.
+Medians on the 8-vCPU Linux VM, with 50 ms between process-tree PSS samples. HelloWorld used Remotion 4.0.551 and the other fixtures used 4.0.550. The two browser paths used concurrency four, CRF 18 and the veryfast preset. All six pairs had identical decoded video hashes and both projects with sound also had matching decoded audio hashes. The final column compares native frames to the Remotion CLI, with 1.0 indicating identical images.
 
 | Project | Remotion | Bloodmotion fast | Bloodmotion native | Native SSIM |
 | --- | ---: | ---: | ---: | ---: |
-| HelloWorld | 5.307 s / 1,291.6 MiB | 4.419 s / 945.7 MiB | 2.167 s / 66.9 MiB | 0.9938 |
-| Media | 5.933 s / 1,015.4 MiB | 2.456 s / 776.5 MiB | 1.188 s / 126.2 MiB | 0.9941 |
-| Tracks | 6.890 s / 1,334.4 MiB | 2.329 s / 718.7 MiB | 0.703 s / 111.2 MiB | 0.9972 |
-| Timing | 5.090 s / 1,054.4 MiB | 1.917 s / 487.8 MiB | 0.361 s / 62.7 MiB | 0.9951 |
-| Vector | 4.703 s / 987.1 MiB | 1.431 s / 452.0 MiB | 0.326 s / 63.2 MiB | 0.9937 |
+| HelloWorld | 5.332 s / 1,292.0 MiB | 4.301 s / 954.7 MiB | 1.905 s / 68.9 MiB | 0.9938 |
+| Media | 5.587 s / 1,251.5 MiB | 2.290 s / 775.7 MiB | 1.059 s / 126.6 MiB | 0.9941 |
+| Tracks | 5.782 s / 1,331.8 MiB | 2.085 s / 724.4 MiB | 0.514 s / 111.4 MiB | 0.9972 |
+| Timing | 5.035 s / 1,025.9 MiB | 2.003 s / 490.2 MiB | 0.400 s / 63.0 MiB | 0.9951 |
+| Vector | 4.706 s / 1,003.3 MiB | 1.450 s / 452.0 MiB | 0.399 s / 63.0 MiB | 0.9937 |
+| Cuts | 6.364 s / 1,458.9 MiB | 2.569 s / 852.2 MiB | 1.291 s / 110.4 MiB | 0.9958 |
 
 ## Five-minute 4K stress test
 
@@ -179,12 +181,12 @@ Pass `--binary /path/to/bloodmotion` to test another build with its own adjacent
 | --- | ---: | ---: | ---: | ---: | ---: |
 | v0.2.0 | 30 | 9,000 | 183.546 s | 628.0 MiB | 28.2 MB |
 | Source | 30 | 9,000 | 56.712 s | 81.5 MiB | 45.1 MB |
-| Native | 60 | 18,000 | 141.386 s | 90.2 MiB | 78.5 MB |
+| Native | 60 | 18,000 | 128.117 s | 90.1 MiB | 78.5 MB |
 | Remotion 4.0.550 | 60 | 18,000 | 1,493.641 s | 3,201.0 MiB | 29.8 MB |
 
 These are single CLI runs on an 8-vCPU Intel Xeon Linux VM. The timer includes React evaluation and MP4 encoding. Verification runs after the timer stops. Memory is the highest sampled sum of process-tree PSS with a 100 ms wait between samples. PSS excludes temporary file storage and sampling can miss brief peaks. Drawing plans used about 26 MB of temporary space at 30 fps and 51 MB at 60 fps. FFmpeg measured 0.99986 mean SSIM across all 9,000 frame pairs against v0.2.0.
 
-The 60 fps runs used different encoder settings. Bloodmotion used fixed QP 14 and Remotion used CRF 18, veryfast and four workers. Development checks shared the VM during part of the Remotion run, which can increase its elapsed time. Earlier native runs took 125.556 s and 146.056 s and produced byte-identical files. Across all 18,000 frames the native video scored 0.98625 mean SSIM against Remotion. The fixture leaves the typeface unspecified, so Chrome used a serif face while Bloodmotion drew embedded Geist. The frame counter and title show the difference.
+The 60 fps runs used different encoder settings. Bloodmotion used fixed QP 14 and Remotion used CRF 18, veryfast and four workers. Development checks shared the VM during part of the Remotion run, which can increase its elapsed time. Earlier native runs took 125.556 s, 146.056 s and 141.386 s and produced byte-identical files. Across all 18,000 frames the native video scored 0.98625 mean SSIM against Remotion. The fixture leaves the typeface unspecified, so Chrome used a serif face while Bloodmotion drew embedded Geist. The frame counter and title show the difference.
 
 ```sh
 ffmpeg -xerror -i build/remotion-60.mp4 -i build/uhd-60.mp4 -lavfi ssim -f null -
