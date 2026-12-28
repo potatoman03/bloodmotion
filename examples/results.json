@@ -1,0 +1,37 @@
+{
+  "series": "Bloodmotion   /   Blood vs. Remotion",
+  "scenes": [
+    {
+      "frames": 96,
+      "title": "15s of video.",
+      "subtitle": "1.10s to render.",
+      "caption": "A 2.4 MB binary made this video without Chrome."
+    },
+    {
+      "frames": 132,
+      "title": "Time to export",
+      "unit": "ms",
+      "bars": [
+        {"label": "Bloodmotion", "value": 1098},
+        {"label": "Remotion", "value": 12328}
+      ],
+      "caption": "Same 450-frame chart animation. Median of three runs."
+    },
+    {
+      "frames": 132,
+      "title": "Peak memory",
+      "unit": "MiB",
+      "bars": [
+        {"label": "Bloodmotion", "value": 60},
+        {"label": "Remotion", "value": 1248}
+      ],
+      "caption": "Sampled across each process tree, counting shared memory proportionally."
+    },
+    {
+      "frames": 90,
+      "title": "11.2x faster",
+      "subtitle": "on this test.",
+      "caption": "One JSON timeline. 720p at 30 fps. Eight Linux vCPUs."
+    }
+  ]
+}

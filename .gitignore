@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/bloodmotion
+/build/
+/bench/node_modules/
+/bench/.cache/
+*.mp4

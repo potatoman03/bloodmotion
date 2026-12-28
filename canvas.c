@@ -1,0 +1,235 @@
+// Single-render backend. Render directly into the encoder's planar I420 buffer.
+#include <stdint.h>
+#include <unistd.h>
+#include <x264.h>
+#include "build/font.h"
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "vendor/stb_truetype.h"
+#define MINIMP4_IMPLEMENTATION
+#include "vendor/minimp4.h"
+
+enum { MAX_SIZE = 160 };
+static int frame_width, frame_height, frame_rate;
+static x264_t *encoder;
+static x264_picture_t picture;
+static MP4E_mux_t *mux;
+static FILE *output;
+static char *target, *temp;
+static stbtt_fontinfo font;
+
+static int write_at(int64_t offset, const void *data, size_t size, void *file) {
+    return fseeko(file, offset, SEEK_SET) || fwrite(data, 1, size, file) != size;
+}
+
+static int init_track(void) {
+    MP4E_track_t video = {
+        .track_media_kind = e_video, .language = "und",
+        .object_type_indication = MP4_OBJECT_TYPE_AVC,
+        .time_scale = frame_rate * 1000, .default_duration = 1000,
+        .u.v = { .width = frame_width, .height = frame_height }
+    };
+    if (MP4E_add_track(mux, &video) != 0) return -1;
+    x264_nal_t *headers;
+    int count;
+    if (x264_encoder_headers(encoder, &headers, &count) < 0) return -1;
+    for (int i = 0; i < count; ++i) {
+        // With Annex B disabled the first four bytes encode the payload length.
+        uint8_t *data = headers[i].p_payload + 4;
+        int size = headers[i].i_payload - 4;
+        if (headers[i].i_type == NAL_SPS && MP4E_set_sps(mux, 0, data, size)) return -1;
+        if (headers[i].i_type == NAL_PPS && MP4E_set_pps(mux, 0, data, size)) return -1;
+    }
+    return 0;
+}
+
+static int encode(x264_picture_t *frame) {
+    x264_nal_t *nals;
+    x264_picture_t result;
+    int count;
+    int bytes = x264_encoder_encode(encoder, &nals, &count, frame, &result);
+    if (bytes <= 0) return bytes;
+    return MP4E_put_sample(mux, 0, nals[0].p_payload, bytes, 1000,
+        result.b_keyframe ? MP4E_SAMPLE_RANDOM_ACCESS : MP4E_SAMPLE_DEFAULT);
+}
+
+int sf_submit(void) {
+    int status = encode(&picture);
+    picture.i_pts++;
+    return status;
+}
+
+int sf_finish(int success) {
+    while (success && x264_encoder_delayed_frames(encoder))
+        if (encode(NULL)) success = 0;
+    if (encoder) x264_encoder_close(encoder);
+    if (picture.img.plane[0]) x264_picture_clean(&picture);
+    if (mux && MP4E_close(mux)) success = 0;
+    if (output && fclose(output)) success = 0;
+    if (success && rename(temp, target)) success = 0;
+    if (!success && output) unlink(temp);
+    free(target);
+    free(temp);
+    return success ? 0 : -1;
+}
+
+int sf_start(const char *path, size_t length, int width, int height, int fps) {
+    frame_width = width;
+    frame_height = height;
+    frame_rate = fps;
+    if (!length || length > 4096 || memchr(path, 0, length)) return -1;
+    target = strndup(path, length);
+    temp = malloc(length + 12);
+    if (!target || !temp) return sf_finish(0);
+    sprintf(temp, "%s.tmp.XXXXXX", target);
+    int fd = mkstemp(temp);
+    if (fd < 0) return sf_finish(0);
+    output = fdopen(fd, "wb");
+    if (!output) {
+        close(fd);
+        unlink(temp);
+        return sf_finish(0);
+    }
+    if (!stbtt_InitFont(&font, vendor_Geist_ttf, 0)) return sf_finish(0);
+    x264_param_t config;
+    if (x264_param_default_preset(&config, "veryfast", NULL)) return sf_finish(0);
+    config.i_log_level = X264_LOG_ERROR;
+    config.i_width = frame_width;
+    config.i_height = frame_height;
+    config.i_csp = X264_CSP_I420;
+    config.i_fps_num = frame_rate;
+    config.i_fps_den = 1;
+    config.i_threads = 4;
+    config.rc.i_lookahead = 0;
+    config.i_sync_lookahead = 0;
+    config.rc.b_mb_tree = 0;
+    config.i_bframe = 0; // DTS = PTS, no composition offset table required
+    config.i_keyint_max = frame_rate * 3;
+    config.b_annexb = 0;
+    config.b_repeat_headers = 0;
+    config.rc.i_rc_method = X264_RC_CRF;
+    config.rc.f_rf_constant = 18;
+    if (x264_picture_alloc(&picture, config.i_csp, frame_width, frame_height)) return sf_finish(0);
+    encoder = x264_encoder_open(&config);
+    mux = MP4E_open(0, 0, output, write_at);
+    if (!encoder || !mux || init_track()) return sf_finish(0);
+    return 0;
+}
+
+static void yuv(uint32_t color, int planes[3]) {
+    int r = color >> 16, g = (color >> 8) & 255, b = color & 255;
+    planes[0] = 16 + ((66*r + 129*g + 25*b + 128) >> 8);
+    planes[1] = 128 + ((-38*r - 74*g + 112*b + 128) >> 8);
+    planes[2] = 128 + ((112*r - 94*g - 18*b + 128) >> 8);
+}
+
+static int opacity = 255;
+
+void sf_opacity(int alpha) {
+    opacity = alpha;
+}
+
+void sf_rect(int x, int y, int width, int height, uint32_t color) {
+    int right = x + width, bottom = y + height;
+    if (right > frame_width) right = frame_width;
+    if (bottom > frame_height) bottom = frame_height;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (right <= x || bottom <= y) return;
+    int planes[3];
+    yuv(color, planes);
+    for (int p = 0; p < 3; ++p) {
+        int shift = p != 0;
+        for (int row = y >> shift; row < (bottom >> shift); ++row) {
+            uint8_t *line = picture.img.plane[p] + row * picture.img.i_stride[p];
+            if (opacity == 255) {
+                memset(line + (x >> shift), planes[p], (right >> shift) - (x >> shift));
+            } else {
+                for (int i = x >> shift; i < (right >> shift); ++i) {
+                    line[i] = (line[i] * (255-opacity) + planes[p] * opacity + 127) / 255;
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    uint8_t *alpha;
+    int w, h, x, y;
+    float advance;
+} Glyph;
+
+// Cache only glyphs actually used, across all frames in this process.
+static Glyph cache[MAX_SIZE + 1][128];
+static Glyph *glyph(unsigned char c, int size) {
+    Glyph *g = &cache[size][c];
+    if (!g->advance) {
+        float scale = stbtt_ScaleForMappingEmToPixels(&font, size);
+        int advance;
+        stbtt_GetCodepointHMetrics(&font, c, &advance, NULL);
+        g->advance = scale * advance - size * 0.035f;
+        g->alpha = stbtt_GetCodepointBitmap(&font, scale, scale, c,
+                                            &g->w, &g->h, &g->x, &g->y);
+    }
+    return g;
+}
+
+static void stamp(Glyph *g, int x, int y, int planes[3]) {
+    if (!g->alpha) return;
+    for (int row = 0; row < g->h; ++row) {
+        int py = y + row + g->y;
+        if (py < 0 || py >= frame_height) continue;
+        for (int col = 0; col < g->w; ++col) {
+            int px = x + col + g->x;
+            int a = (g->alpha[row * g->w + col] * opacity + 127) / 255;
+            if (!a || px < 0 || px >= frame_width) continue;
+            for (int p = 0; p < 3; ++p) {
+                int shift = p != 0;
+                uint8_t *dest = picture.img.plane[p] + (py >> shift) * picture.img.i_stride[p] + (px >> shift);
+                *dest = (*dest * (255-a) + planes[p] * a + 127) / 255;
+            }
+        }
+    }
+}
+
+void sf_text(const unsigned char *text, size_t length, int x, int y, int size,
+             uint32_t color, int align, int max_width) {
+    if (size < 1 || size > MAX_SIZE) return;
+    float width = 0;
+    for (size_t i = 0; i < length; ++i) {
+        if (text[i] < 32 || text[i] > 126) return;
+        width += glyph(text[i], size)->advance;
+    }
+    if (width > max_width && size > 1) {
+        int smaller = (int)(size * max_width / width);
+        sf_text(text, length, x, y, smaller < 1 ? 1 : smaller, color, align, max_width);
+        return;
+    }
+    int planes[3];
+    yuv(color, planes);
+    float pen = x;
+    if (align == 1) pen -= width;
+    if (align == 2) pen -= width / 2;
+    for (size_t i = 0; i < length; ++i) {
+        Glyph *g = glyph(text[i], size);
+        stamp(g, (int)(pen + 0.5f), y, planes);
+        pen += g->advance;
+    }
+}
+
+// Replace the CLI process so Remotion keeps the terminal, signals and exit code.
+int sf_bridge(const char *json, size_t length) {
+    char script[4096];
+    ssize_t n = readlink("/proc/self/exe", script, sizeof(script) - 1);
+    if (n < 0) return -1;
+    script[n] = 0;
+    char *base = strrchr(script, '/');
+    const char suffix[] = "/bridge/cli.mjs";
+    if (!base || (size_t)(base - script) + sizeof(suffix) > sizeof(script)) return -1;
+    memcpy(base, suffix, sizeof(suffix));
+    if (access(script, R_OK)) return -1;
+    char *args = strndup(json, length);
+    if (!args) return -1;
+    execlp("node", "node", script, args, (char *)NULL);
+    free(args);
+    return -1;
+}

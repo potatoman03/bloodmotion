@@ -1,0 +1,228 @@
+namespace bloodmotion
+
+priv extern service Bridge {
+    fn launch(args: [u8]) -> i32 = "sf_bridge"
+}
+
+priv extern service Canvas {
+    fn start(path: [u8], width: i32, height: i32, fps: i32) -> i32 = "sf_start"
+    fn opacity(alpha: i32) = "sf_opacity"
+    fn rect(x: i32, y: i32, width: i32, height: i32, color: u32) = "sf_rect"
+    fn text(label: [u8], x: i32, baseline: i32, size: i32, color: u32, align: i32, max_width: i32) = "sf_text"
+    fn submit() -> i32 = "sf_submit"
+    fn finish(success: i32) -> i32 = "sf_finish"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Row {
+    label: str
+    value: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Scene {
+    frames: u64
+    title: str
+    subtitle: str = ""
+    caption: str
+    unit: str = ""
+    bars: Vec<Row> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Film {
+    series: str
+    scenes: Vec<Scene>
+}
+
+priv fn valid_text(label: str, limit: u64) -> bool {
+    if label.trim().is_empty() || label.len() > limit { return false }
+    for c in label.chars() {
+        if c < 32 || c > 126 { return false }
+    }
+    true
+}
+
+priv fn problem(film: Film) -> str {
+    if !valid_text(film.series, 50) { return "Expected a series name (1-50 printable ASCII characters)." }
+    if film.scenes.is_empty() || film.scenes.len() > 20 { return "Expected 1-20 scenes." }
+    for i in 0..film.scenes.len() {
+        let scene = film.scenes[i]
+        let where = "Scene ${i + 1}"
+        if scene.frames < 45 || scene.frames > 900 { return "$where needs 45-900 frames." }
+        if !valid_text(scene.title, 42) || !valid_text(scene.caption, 84) {
+            return "$where needs a title (1-42 chars) and caption (1-84 chars) in printable ASCII."
+        }
+        if scene.bars.is_empty() {
+            if !valid_text(scene.subtitle, 32) || !scene.unit.is_empty() {
+                return "$where needs a subtitle (1-32 printable ASCII chars) and no unit."
+            }
+        } else {
+            if scene.bars.len() != 2 || !valid_text(scene.unit, 10) || !scene.subtitle.is_empty() {
+                return "$where needs two bars, one unit (1-10 printable ASCII chars) and no subtitle."
+            }
+            for row in scene.bars {
+                if !valid_text(row.label, 32) || row.value > 999999999 {
+                    return "$where needs labels (1-32 printable ASCII chars) and values up to 999999999."
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv const PAPER: u32 = 0xf6f5ed
+priv const INK: u32 = 0x151622
+priv const BLUE: u32 = 0x2834eb
+priv const ORANGE: u32 = 0xff592f
+priv const LIME: u32 = 0xe1ff61
+
+// Clamped cubic ease-out in integer pixels. Frames can be sampled independently.
+priv fn ease(frame: i32, length: i32, distance: i32) -> i32 {
+    if frame <= 0 { return 0 }
+    if frame >= length { return distance }
+    let t = length - frame
+    distance - distance * t * t * t / (length * length * length)
+}
+
+priv fn label(value: str, x: i32, y: i32, size: i32, color: u32, width: i32) needs { Canvas } {
+    Canvas.text(value, x, y, size, color, 0, width)
+}
+
+priv fn flag(frame: i32, color: u32, accent: u32) needs { Canvas } {
+    for column in 0..10 {
+        let col = column.to_i32()
+        let x = 798 + col * 54 + 480 - ease(frame - col, 24, 480)
+        let phase = (frame + 60 - col * 6) % 60
+        let t = if phase < 30 { phase - 15 } else { 45 - phase }
+        let wave = t * (30 - std.num.max(t, -t)) / 6
+        for line in 0..7 {
+            let row = line.to_i32()
+            if (row + col) % 2 == 0 {
+                let fill = if row == 4 && col == 2 { accent } else { color }
+                Canvas.rect(x, 176 + wave + row * 54, 54, 54, fill)
+            }
+        }
+    }
+}
+
+priv fn chart(scene: Scene, frame: i32) needs { Canvas } {
+    label(scene.title, 60, 218 - ease(frame, 16, 30), 86, INK, 1150)
+    let peak = std.num.max(1u64, std.num.max(scene.bars[0].value, scene.bars[1].value))
+    for i in 0..2 {
+        let row = scene.bars[i]
+        let y = 298 + i.to_i32() * 162
+        let fill = if i == 0 { BLUE } else { INK }
+        let step = ease(frame - 6 - i.to_i32() * 3, 32, 10000)
+        let value = (row.value * step.to_u64() + 5000) / 10000
+        let width = (row.value * 1152 * step.to_u64() / (peak * 10000)).to_i32()
+        label(row.label, 64, y, 38, INK, 640)
+        Canvas.text("$value ${scene.unit}", 1216, y, 54, fill, 1, 460)
+        Canvas.rect(64, y + 22, 1152, 54, 0xe2e1da)
+        Canvas.rect(64, y + 22, width, 54, fill)
+        for tick in 1..20 {
+            Canvas.rect(64 + 1152 * tick.to_i32() / 20, y + 22, 2, 10, PAPER)
+        }
+    }
+}
+
+priv fn draw(film: Film, index: u64, frame: i32, elapsed: u64, total: u64) needs { Canvas } {
+    let scene = film.scenes[index]
+    let card = scene.bars.is_empty()
+    let closing = card && index > 0
+    let bg = if closing { LIME } else if card { BLUE } else { PAPER }
+    let fg = if card && !closing { PAPER } else { INK }
+    let accent = if closing { BLUE } else if card { LIME } else { BLUE }
+    Canvas.rect(0, 0, 1280, 720, bg)
+    for i in 0..3 {
+        Canvas.rect(64 + 12 * i.to_i32(), 46 - i.to_i32() * 4, 8, 24, accent)
+    }
+    label(film.series, 118, 64, 26, fg, 950)
+    Canvas.text("${index + 1}  /  ${film.scenes.len()}", 1216, 64, 26, fg, 1, 160)
+    if card {
+        flag(frame, fg, accent)
+        label(scene.title, 56, 358 - ease(frame, 20, 44), 128, fg, 700)
+        label(scene.subtitle, 56, 504 - ease(frame - 4, 22, 62), 128, accent, 700)
+    } else {
+        chart(scene, frame)
+    }
+    Canvas.rect(64, 598, 1152, 2, fg)
+    label(scene.caption, 64, 668 - ease(frame - 4, 14, 8), 32, fg, 1152)
+    Canvas.rect(0, 710, ((elapsed + 1) * 1280 / total).to_i32(), 10, accent)
+    let left = scene.frames.to_i32() - frame
+    if left <= 9 && index + 1 < film.scenes.len() {
+        Canvas.rect(0, 0, ease(10 - left, 9, 1280), 720, ORANGE)
+    }
+    if index > 0 && frame < 9 {
+        Canvas.rect(ease(frame, 9, 1280), 0, 1280, 720, ORANGE)
+    }
+}
+
+priv fn render(film: Film, path: str) -> bool needs { Canvas } {
+    let total: u64 = 0
+    for scene in film.scenes { total += scene.frames }
+    if Canvas.start(path, 1280, 720, 30) != 0 { return false }
+    let elapsed: u64 = 0
+    for i in 0..film.scenes.len() {
+        for frame in 0..film.scenes[i].frames {
+            draw(film, i, frame.to_i32(), elapsed, total)
+            if Canvas.submit() != 0 {
+                let _ = Canvas.finish(0)
+                return false
+            }
+            elapsed += 1
+        }
+    }
+    Canvas.finish(1) == 0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--help" {
+        std.sys.Stdio.eprintln("bloodmotion TIMELINE.json OUTPUT.mp4")
+        std.sys.Stdio.eprintln("bloodmotion check TIMELINE.json")
+        std.sys.Stdio.eprintln("bloodmotion compositions ENTRY [--props=JSON_OR_PATH] [--native]")
+        std.sys.Stdio.eprintln("bloodmotion render ENTRY ID OUTPUT.mp4 [--props=JSON_OR_PATH] [--native]")
+        std.sys.Stdio.eprintln("bloodmotion clip ENTRY ID NEW_DIRECTORY [--props=JSON_OR_PATH] [--native]")
+        std.sys.Stdio.eprintln("bloodmotion export TIMELINE.json NEW_DIRECTORY")
+        return 0
+    }
+    if args.len() >= 2 && (args[0] == "compositions" || args[0] == "render" || args[0] == "export" || args[0] == "clip") {
+        provide { Bridge } {
+            let _ = Bridge.launch(std.json.encode(args))
+        }
+        std.sys.Stdio.eprintln("Cannot start the Remotion bridge. Keep bridge/ beside the binary and install Node.js.")
+        return 1
+    }
+    if args.len() == 3 && args[0] == "--frame-plan" && args[2].ends_with(".mp4") {
+        provide { Canvas } { return render_plan(args[1], args[2]) }
+    }
+    let checking = args.len() == 2 && args[0] == "check"
+    if !checking && (args.len() != 2 || !args[1].ends_with(".mp4") || args[0] == args[1]) {
+        std.sys.Stdio.eprintln("Usage: bloodmotion timeline.json output.mp4 (see --help)")
+        return 2
+    }
+    let input: Option<str> = try std.sys.Fs.read_text(if checking { args[1] } else { args[0] })
+    let .Some(json) = input else {
+        std.sys.Stdio.eprintln("Cannot read timeline as UTF-8.")
+        return 2
+    }
+    let .Ok(film) = try std.json.decode<Film>(json) else {
+        std.sys.Stdio.eprintln("Invalid timeline JSON. See examples/race.json for the schema.")
+        return 2
+    }
+    let error = problem(film)
+    if !error.is_empty() {
+        std.sys.Stdio.eprintln(error)
+        return 2
+    }
+    if checking { return 0 }
+    if !(provide { Canvas } { render(film, args[1]) }) {
+        std.sys.Stdio.eprintln("Could not encode or save MP4.")
+        return 1
+    }
+    0
+}

@@ -1,0 +1,18 @@
+namespace bloodmotion
+
+test "ease clamps before and after a transition" {
+    assert ease(-1, 32, 10000) == 0
+    assert ease(16, 32, 10000) == 8750
+    assert ease(33, 32, 10000) == 10000
+}
+
+test "a title card defaults to no bars" {
+    let film = std.json.decode<Film>(r#"{"series":"Run","scenes":[{"title":"Fast","subtitle":"Track","caption":"Timer","frames":60}]}"#)?
+    assert problem(film).is_empty()
+    assert film.scenes[0].bars.is_empty()
+}
+
+test "reject partial comparisons before drawing" {
+    let film = std.json.decode<Film>(r#"{"series":"Run","scenes":[{"title":"Time","caption":"Timer","frames":90,"unit":"s","bars":[{"label":"A","value":1}]}]}"#)?
+    assert !problem(film).is_empty()
+}

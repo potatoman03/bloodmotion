@@ -1,0 +1,75 @@
+namespace bloodmotion
+
+// The JSX adapter supplies one ordered list of rectangles and labels per frame.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Draw {
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+    color: u32
+    text: str = ""
+    align: i32 = 0
+    alpha: u8 = 255
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Plan {
+    width: i32
+    height: i32
+    fps: i32
+    frames: Vec<Vec<Draw>>
+}
+
+priv fn valid_plan(plan: Plan) -> bool {
+    if plan.width < 16 || plan.width > 4096 || plan.width % 2 != 0 { return false }
+    if plan.height < 16 || plan.height > 4096 || plan.height % 2 != 0 { return false }
+    if plan.fps < 1 || plan.fps > 120 || plan.frames.is_empty() || plan.frames.len() > 18000 { return false }
+    for frame in plan.frames {
+        for op in frame {
+            if op.x < -65536 || op.x > 65536 || op.y < -65536 || op.y > 65536 { return false }
+            if op.width < 0 || op.width > 65536 || op.height < 0 || op.height > 65536 { return false }
+            if op.color > 0xffffff || op.align < 0 || op.align > 2 { return false }
+            if !op.text.is_empty() && (op.height < 1 || op.height > 160 || !valid_text(op.text, 512)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn render_plan(input: str, output: str) -> u8 needs { Canvas, std.sys.Fs, std.sys.Stdio } {
+    let raw = std.sys.Fs.read_text(input) ?? ""
+    let .Ok(plan) = try std.json.decode<Plan>(raw) else {
+        std.sys.Stdio.eprintln("Cannot read native frame plan.")
+        return 2
+    }
+    if !valid_plan(plan) {
+        std.sys.Stdio.eprintln("Invalid native frame dimensions, timing or drawing command.")
+        return 2
+    }
+    if Canvas.start(output, plan.width, plan.height, plan.fps) != 0 {
+        std.sys.Stdio.eprintln("Cannot open native video output.")
+        return 1
+    }
+    for frame in plan.frames {
+        Canvas.opacity(255)
+        Canvas.rect(0, 0, plan.width, plan.height, 0)
+        for op in frame {
+            Canvas.opacity(op.alpha.to_i32())
+            if op.text.is_empty() {
+                Canvas.rect(op.x, op.y, op.width, op.height, op.color)
+            } else {
+                Canvas.text(op.text, op.x, op.y, op.height, op.color, op.align, op.width)
+            }
+        }
+        if Canvas.submit() != 0 {
+            let _ = Canvas.finish(0)
+            return 1
+        }
+    }
+    if Canvas.finish(1) != 0 { return 1 }
+    0
+}

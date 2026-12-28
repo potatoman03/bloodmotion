@@ -1,0 +1,31 @@
+{
+  "series": "Build lab   /   Sample data",
+  "scenes": [
+    {
+      "frames": 90,
+      "title": "Ship more.",
+      "subtitle": "Wait less.",
+      "caption": "Can a shared cache speed up a build?"
+    },
+    {
+      "frames": 135,
+      "title": "Build time",
+      "unit": "sec",
+      "bars": [{"label": "Shared cache", "value": 16}, {"label": "Cold build", "value": 92}],
+      "caption": "Same source, same machine. Only the cache changed."
+    },
+    {
+      "frames": 135,
+      "title": "Peak memory",
+      "unit": "MiB",
+      "bars": [{"label": "Shared cache", "value": 360}, {"label": "Cold build", "value": 810}],
+      "caption": "Reusing artifacts cuts the amount of work in memory."
+    },
+    {
+      "frames": 90,
+      "title": "76 seconds",
+      "subtitle": "back.",
+      "caption": "Illustrative numbers for a single build."
+    }
+  ]
+}
