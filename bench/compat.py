@@ -52,6 +52,43 @@ registerRoot(() => <Composition id="LateError" component={LateError}
     assert not list(output.parent.glob(output.name + '.tmp.*'))
 
 
+def check_grouped_labels(project):
+    entry = project / 'labels.jsx'
+    (project / 'labels.css').write_text('.card { background: #dd1111; }')
+    entry.write_text("""import {AbsoluteFill, Composition, Loop, Sequence, Series, registerRoot} from 'remotion';
+import './labels.css';
+function Label() {
+  const active = Loop.useLoop()?.iteration === 2;
+  return <AbsoluteFill className="card" style={{backgroundColor: active ? '#122293' : '#11aa11'}}>
+    <div style={{position: 'absolute', bottom: 80, fontSize: 32}}>Label</div>
+    <div style={{fontFamily: 'Arial'}}><span style={{position: 'absolute', top: 20}}>Title</span></div>
+  </AbsoluteFill>;
+}
+const Scene = () => <Series><>
+  <Series.Sequence durationInFrames={2}><AbsoluteFill /></Series.Sequence>
+  <Series.Sequence durationInFrames={12}>
+    <Loop durationInFrames={12}><Sequence loop durationInFrames={4}><Label /></Sequence></Loop>
+  </Series.Sequence>
+</></Series>;
+registerRoot(() => <Composition id="Labels" component={Scene}
+  width={320} height={180} fps={24} durationInFrames={14} />);
+""")
+    # Compare the blue background and text bounds directly. The two paths
+    # use different default fonts for the bottom label.
+    baselines = []
+    for mode in ('native', 'fast'):
+        image = project / (mode + '.png')
+        run('still', entry, 'Labels', image, '--' + mode, '--frame=11')
+        rgb = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', image,
+                                       '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
+        assert all(abs(a - b) < 5 for a, b in zip(rgb[:3], (18, 34, 147)))
+        blue = rgb[2::3]
+        rows = [y for y in range(180) if min(blue[y*320:(y+1)*320]) < 60]
+        assert min(rows) < 40 and 85 <= max(rows) <= 100
+        baselines.append(max(rows))
+    assert abs(baselines[0] - baselines[1]) <= 4
+
+
 def check_ranges(folder, project, film):
     direct = folder / 'direct.mp4'
     native = folder / 'range.mp4'
@@ -127,6 +164,7 @@ def check(folder):
     run('export', film, project, fail=True)
     (project / 'node_modules').symlink_to(ROOT / 'bench/node_modules', target_is_directory=True)
     check_partial_render(project, native)
+    check_grouped_labels(project)
     check_ranges(folder, project, film)
     invalid = json.loads(film.read_text())
     invalid['series'] = 'x' * 51

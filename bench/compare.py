@@ -69,10 +69,29 @@ def check_audio(path, timed_track=True):
         assert abs(rises - 44) < 3, rises
 
 
+def check_portrait(folder):
+    # The display matrix changes the intrinsic size from 640x360 to 360x640.
+    subprocess.run(['ffmpeg', '-v', 'error', '-i', folder / 'source.mp4', '-c', 'copy',
+                    '-metadata:s:v:0', 'rotate=90', folder / 'portrait.mp4'], check=True)
+    entry = folder / 'portrait.tsx'
+    entry.write_text("""import {AbsoluteFill, Composition, OffthreadVideo, registerRoot} from 'remotion';
+import video from './portrait.mp4';
+const Scene = () => <AbsoluteFill style={{background: '#101133'}}>
+  <OffthreadVideo muted src={video} style={{position: 'absolute'}} />
+</AbsoluteFill>;
+registerRoot(() => <Composition id="Portrait" component={Scene} width={640} height={640}
+  fps={24} durationInFrames={12} />);
+""")
+    for mode in ('native', 'fast'):
+        invoke('still', entry, 'Portrait', folder / (mode + '.png'), '--' + mode, '--frame=9')
+    assert compare(folder / 'native.png', folder / 'fast.png') > 0.99
+
+
 def check_cut(entry):
     # Cutting the 24 fps source between frames at a different composition
     # rate must select the same source image as rendering from frame zero.
     folder = entry.parent
+    check_portrait(folder)
     full = folder / 'full.mp4'
     cut = folder / 'cut.mp4'
     cross_rate = folder / 'cross-rate.tsx'
