@@ -61,7 +61,11 @@ function Label() {
   const active = Loop.useLoop()?.iteration === 2;
   return <AbsoluteFill className="card" style={{backgroundColor: active ? '#122293' : '#11aa11'}}>
     <div style={{position: 'absolute', bottom: 80, fontSize: 32}}>Label</div>
-    <div style={{fontFamily: 'Arial'}}><span style={{position: 'absolute', top: 20}}>Title</span></div>
+    <div style={{fontFamily: 'Arial'}}>
+      <span style={{position: 'absolute', top: 20, bottom: 20}}>Title</span>
+      <span style={{position: 'absolute', top: 20, bottom: 20, left: 180,
+        display: 'flex', alignItems: 'center'}}>Center</span>
+    </div>
   </AbsoluteFill>;
 }
 const Scene = () => <Series><>
@@ -83,7 +87,9 @@ registerRoot(() => <Composition id="Labels" component={Scene}
                                        '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
         assert all(abs(a - b) < 5 for a, b in zip(rgb[:3], (18, 34, 147)))
         blue = rgb[2::3]
-        rows = [y for y in range(180) if min(blue[y*320:(y+1)*320]) < 60]
+        rows = [y for y in range(180) if min(blue[y*320:y*320+160]) < 60]
+        centered = [y for y in range(180) if min(blue[y*320+160:(y+1)*320]) < 60]
+        assert abs((min(centered) + max(centered)) / 2 - 90) <= 4
         assert min(rows) < 40 and 85 <= max(rows) <= 100
         baselines.append(max(rows))
     assert abs(baselines[0] - baselines[1]) <= 4

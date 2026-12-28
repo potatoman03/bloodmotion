@@ -1,4 +1,4 @@
-import {layout, pixels} from './layout.mjs';
+import {layout, lineHeight, pixels} from './layout.mjs';
 
 const shapes = new Set([
   'path', 'defs', 'g', 'circle', 'ellipse', 'rect', 'line', 'polygon', 'polyline',
@@ -112,7 +112,8 @@ export function vectorRuntime(React, Box, Time, render, draw, Element) {
         opacity: factor === 0 ? 0 : 1}, children);
     });
     const ascent = style.fontFamily === 'sans-serif' ? 0.87 : 0.83;
-    emit(box, h('text', {x, y: Math.round((box.height - size) / 2 + size * ascent),
+    const height = box.centered ? box.height : lineHeight(size);
+    emit(box, h('text', {x, y: Math.round((height - size) / 2 + size * ascent),
       textAnchor: anchor, fontFamily: family, fontSize: size, fontWeight: weight,
       fill: '#' + box.color.toString(16).padStart(6, '0'), xmlSpace: 'preserve'}, spans));
   }

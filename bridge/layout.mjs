@@ -13,6 +13,10 @@ export function pixels(value, base) {
   return Number(match[1]) * (match[2] === '%' ? base / 100 : 1);
 }
 
+export function lineHeight(size) {
+  return Math.ceil(size * 1.15);
+}
+
 function color(value) {
   const rgb = /^rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)(?:,\s*1(?:\.0+)?)?\)$/.exec(value);
   if (rgb && rgb.slice(1).every(n => Number(n) <= 255)) {

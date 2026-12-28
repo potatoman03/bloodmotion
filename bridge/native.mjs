@@ -3,7 +3,7 @@ import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {createRequire} from 'node:module';
 import {spawnSync} from 'node:child_process';
-import {drawBox, layout, pixels} from './layout.mjs';
+import {drawBox, layout, lineHeight, pixels} from './layout.mjs';
 import {mediaRuntime, renderMedia, saveStill} from './media.mjs';
 import {localDirectories} from './resolve.mjs';
 import {renderOptions, printComposition, resolveRange} from './options.mjs';
@@ -90,7 +90,7 @@ function makeRuntime(project, inputProps, muted) {
     if ((rich || bottomLabel) && !fill && styles.height == null && styles.inset == null &&
         (style.top == null || style.bottom == null)) {
       const size = pixels(style.fontSize ?? parent.size, parent.size);
-      styles.height = Math.ceil(size * 1.15);
+      styles.height = lineHeight(size);
       if (heading && styles.bottom != null) styles.marginTop = -Math.round(size * 0.67);
     }
     const box = layout(parent, styles, fill);
