@@ -92,11 +92,39 @@ registerRoot(() => <>
         assert compare(folder / 'native.png', folder / 'fast.png') > minimum
 
 
+def check_hd_color(folder):
+    # Untagged HD footage should retain its color across the source width
+    # and when both dimensions are specified.
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                    'color=yellow:size=1280x720:duration=0.2', '-c:v', 'libx264',
+                    folder / 'yellow.mp4'], check=True)
+    entry = folder / 'colors.tsx'
+    entry.write_text("""import React from 'react';
+import {Composition, OffthreadVideo, registerRoot} from 'remotion';
+import video from './yellow.mp4';
+const Scene = () => <>{[1278, 1280, 1282, 1282].map((width, i) =>
+  <OffthreadVideo key={i} muted src={video} style={{position: 'absolute',
+    top: i * 60, width, height: i === 3 ? 722 : undefined}} />)}</>;
+registerRoot(() => <Composition id="Colors" component={Scene} width={320} height={240}
+  fps={24} durationInFrames={4} />);
+""")
+    samples = []
+    for mode in ('native', 'fast'):
+        image = folder / (mode + '.png')
+        invoke('still', entry, 'Colors', image, '--' + mode)
+        rgb = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', image,
+                                       '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
+        samples.append([rgb[3 * (row * 320 + 160) + 1] for row in (30, 90, 150, 210)])
+    assert max(samples[0]) - min(samples[0]) <= 2
+    assert all(abs(a - b) <= 4 for a, b in zip(*samples))
+
+
 def check_cut(entry):
     # Cutting the 24 fps source between frames at a different composition
     # rate must select the same source image as rendering from frame zero.
     folder = entry.parent
     check_portrait(folder)
+    check_hd_color(folder)
     full = folder / 'full.mp4'
     cut = folder / 'cut.mp4'
     cross_rate = folder / 'cross-rate.tsx'

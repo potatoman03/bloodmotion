@@ -8,9 +8,7 @@ const ffmpeg = ['-nostdin', '-v', 'error', '-xerror', '-filter_threads', '1'];
 
 export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, resolveStyle, background}) {
   const dimensions = new Map();
-  function naturalSize(src, style, parent) {
-    if (parent.stretchWidth && style.position == null) style.width ??= parent.width;
-    if (style.width != null && style.height != null) return false;
+  function sourceInfo(src) {
     if (!dimensions.has(src)) {
       const info = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
         '-show_streams', '-of', 'json', src]);
@@ -28,7 +26,13 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
         untaggedHD: !color_space && Math.max(width, height) >= 1280,
       });
     }
-    const {width, height} = dimensions.get(src);
+    return dimensions.get(src);
+  }
+
+  function naturalSize(src, style, parent) {
+    if (parent.stretchWidth && style.position == null) style.width ??= parent.width;
+    if (style.width != null && style.height != null) return false;
+    const {width, height} = sourceInfo(src);
     // Round only the inferred axis to the nearest I420 chroma boundary.
     if (style.width == null) {
       style.width = style.height == null ? width : 2 * Math.round(pixels(style.height, parent.height) * width / height / 2);
@@ -101,7 +105,7 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
       if (!statSync(src).isFile()) throw new Error('Expected a local media file');
       track = {key, kind, src, sound, volume, start: frame, offset, length: 0,
         width: box?.width, height: box?.height, fit, upscale,
-        untaggedHD: kind === 'video' && upscale && dimensions.get(src).untaggedHD};
+        untaggedHD: kind === 'video' && sourceInfo(src).untaggedHD};
       tracks.push(track);
     }
     if (box) {
@@ -184,8 +188,9 @@ function decodeArgs(track, fps) {
   }
   // For auto-sized enlargements interpolate in RGB like the browser before
   // subsampling chroma. Keep ordinary and downscaled video in planar YUV.
-  // Match the browser's HD fallback when FFmpeg has no input color matrix.
-  if (track.untaggedHD) filters.push('scale=in_color_matrix=bt709');
+  // Interpret untagged HD consistently across all layouts. The canvas
+  // blends planar YUV in BT.601, including pixels converted via RGBA.
+  if (track.untaggedHD) filters.push('scale=in_color_matrix=bt709:out_color_matrix=bt601');
   filters.push(track.upscale ? 'format=rgba' : 'format=yuva420p');
   const flags = track.upscale ? ':flags=bilinear' : '';
   const scale = 'scale=' + width + ':' + height + flags;
