@@ -1,5 +1,6 @@
 """Integration checks for Remotion and native rendering. Run after npm ci --prefix bench."""
 import json
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -33,6 +34,44 @@ def compare(first, second):
     print('Full-video SSIM', score, flush=True)
     assert score > 0.97
     return score
+
+
+def check_svg_order(folder):
+    # Reuse slots at different sizes, skip frames and paint a second layer
+    # inline. A moving transparent region exposes stale pixels from prior jobs.
+    def layer(size, x, color):
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}">'
+               f'<rect x="{x}" width="80" height="200" fill="{color}"/></svg>')
+        return dict(x=0, y=0, width=size, height=size, color=0, svg=svg)
+
+    frames = []
+    for i in range(35):
+        frame = [dict(x=0, y=0, width=640, height=640, color=0x112233)]
+        if i % 5:
+            frame.append(layer(512 + 2 * i, 10 * i, 'red'))
+            frame.append(layer(128, i, 'blue'))
+        frames.append(frame)
+    plan = dict(width=640, height=640, fps=30, frames=frames)
+    source = folder / 'vectors.json'
+    source.write_text(json.dumps(plan))
+    output = folder / 'vectors.mp4'
+    cpus = os.sched_getaffinity(0)
+    try:
+        os.sched_setaffinity(0, {min(cpus)})
+        run('--frame-plan', source, output)
+    finally:
+        os.sched_setaffinity(0, cpus)
+    serial = output.read_bytes()
+    run('--frame-plan', source, output)
+    assert output.read_bytes() == serial
+    inspect(output, 640, 640, 30, len(frames))
+
+    # Fail with other jobs still in flight and preserve the previous export.
+    frames[2][1]['svg'] = '<svg'
+    source.write_text(json.dumps(plan))
+    run('--frame-plan', source, output, fail=True)
+    assert output.read_bytes() == serial
+    assert not list(folder.glob(output.name + '.tmp.*'))
 
 
 def check_partial_render(project, output):
@@ -134,6 +173,7 @@ def check_ranges(folder, project, film):
 
 
 def check(folder):
+    check_svg_order(folder)
     props = folder / 'custom props.json'
     props.write_text(json.dumps({'title': 'One take.', 'seconds': 5}))
     listed = run('compositions', ENTRY, '--native', '--props', props)
