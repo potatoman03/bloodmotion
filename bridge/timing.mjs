@@ -33,6 +33,10 @@ export function timing(React, Time, Element) {
     if (layout !== 'none' && (style || width != null || height != null)) {
       content = h(Element, {fill: true, style: {width, height, ...style}}, children);
     }
+    if (loop) {
+      const iteration = Math.floor(snap(local / durationInFrames));
+      content = h(Iteration.Provider, {value: {iteration, durationInFrames}}, content);
+    }
     return h(Time.Provider, {value: time}, content);
   }
 
