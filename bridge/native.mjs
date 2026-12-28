@@ -87,11 +87,20 @@ function makeRuntime(project, inputProps, muted) {
     const rich = heading || (strings.length > 0 && (strings.length !== items.length || systemFont || unicode));
     const bottomLabel = strings.length && style.bottom != null && style.top == null;
     const styles = rich || bottomLabel ? {...style} : style;
-    if ((rich || bottomLabel) && !fill && styles.height == null && styles.inset == null &&
-        (style.top == null || style.bottom == null)) {
+    let lineSize;
+    if (rich || bottomLabel) {
       const size = pixels(style.fontSize ?? parent.size, parent.size);
-      styles.height = lineHeight(size);
-      if (heading && styles.bottom != null) styles.marginTop = -Math.round(size * 0.67);
+      // Inline runs share a baseline. A span's transform changes its paint,
+      // while its unscaled font size contributes to the line box.
+      lineSize = items.reduce((largest, item) => {
+        const fontSize = item.props?.style?.fontSize;
+        return fontSize == null ? largest : Math.max(largest, pixels(fontSize, size));
+      }, size);
+      if (!fill && styles.height == null && styles.inset == null &&
+          (style.top == null || style.bottom == null)) {
+        styles.height = lineHeight(lineSize);
+        if (heading && styles.bottom != null) styles.marginTop = -Math.round(size * 0.67);
+      }
     }
     const box = layout(parent, styles, fill);
     if (!box) return null;
@@ -99,7 +108,7 @@ function makeRuntime(project, inputProps, muted) {
       transformBox(parent, box);
       if (box.background) vectors.background(box);
       if (rich || strings.length) {
-        vectors.inlineText(box, items, {...style, fontFamily, fontWeight}, heading);
+        vectors.inlineText(box, items, {...style, fontFamily, fontWeight}, heading, lineSize);
         return null;
       }
     }

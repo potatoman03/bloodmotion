@@ -85,7 +85,7 @@ export function vectorRuntime(React, Box, Time, render, draw, Element) {
     emit(box, h('g', null, h('defs', null, gradient), rect));
   }
 
-  function inlineText(box, items, style, heading) {
+  function inlineText(box, items, style, heading, lineSize = box.size) {
     const size = box.size;
     const family = style.fontFamily === 'sans-serif' ? 'Arial' : style.fontFamily ?? 'sans-serif';
     const weight = style.fontWeight ?? (heading ? 'bold' : 'normal');
@@ -112,8 +112,8 @@ export function vectorRuntime(React, Box, Time, render, draw, Element) {
         opacity: factor === 0 ? 0 : 1}, children);
     });
     const ascent = style.fontFamily === 'sans-serif' ? 0.87 : 0.83;
-    const height = box.centered ? box.height : lineHeight(size);
-    emit(box, h('text', {x, y: Math.round((height - size) / 2 + size * ascent),
+    const height = box.centered ? box.height : lineHeight(lineSize);
+    emit(box, h('text', {x, y: Math.round((height - lineSize) / 2 + lineSize * ascent),
       textAnchor: anchor, fontFamily: family, fontSize: size, fontWeight: weight,
       fill: '#' + box.color.toString(16).padStart(6, '0'), xmlSpace: 'preserve'}, spans));
   }
