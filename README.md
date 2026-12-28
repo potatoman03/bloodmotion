@@ -1,8 +1,6 @@
 # Bloodmotion
 
-[Download v0.2.0 for Linux x86-64](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-linux-x86_64-v0.2.0.zip) · [Launch video](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-launch.mp4)
-
-**Five minutes of 4K60 in 2 min 8 s.** The native renderer exported 18,000 frames of animated charts with 90.1 MiB sampled peak process-tree memory on an 8-vCPU Linux VM. [Reproduce the stress test](#five-minute-4k-stress-test)
+[Download v0.2.0 for Linux x86-64](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-linux-x86_64-v0.2.0.zip) · [v0.2.0 launch video](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-launch.mp4)
 
 Render existing Remotion projects, move clips between projects or turn a JSON timeline into a silent 1280 × 720, 30 fps H.264 MP4. The Linux x86-64 executable includes the font, video encoder and muxer. It uses the system C and math libraries. Tested on Ubuntu 22.04 with an x86-64-v3 CPU.
 
@@ -11,6 +9,19 @@ Render existing Remotion projects, move clips between projects or turn a JSON ti
 ```
 
 Run `./build.sh` first when working from source. See [Rebuild](#rebuild) for prerequisites. Edit the JSON and run again. A successful render replaces the destination atomically. Exit status 2 indicates invalid input and 1 indicates an output or encoder failure.
+
+## Benchmarks
+
+**Bloodmotion rendered a five-minute 4K60 chart in 2 min 38 s.** Remotion took 24 min 54 s. Both rendered the same 18,000 frames on an 8-vCPU Linux VM.
+
+| Composition | Bloodmotion `--native` | Remotion CLI | Speedup | Peak memory reduction |
+| --- | ---: | ---: | ---: | ---: |
+| [5 min chart, 3840 × 2160 at 60 fps](#five-minute-4k-stress-test) | 157.63 s / 90.0 MiB | 1,493.64 s / 3,201.0 MiB | **9.5×** | **97.2%** |
+| [28 s launch video, 1080 × 1920 at 30 fps](#launch-video-benchmark) | 25.02 s / 210.3 MiB | 37.78 s / 2,967.4 MiB | **1.51×** | **92.9%** |
+
+Each cell shows CLI wall time and sampled peak process-tree memory (PSS) for one run. These tests used builds newer than v0.2.0. The 4K encoders used different quality settings, and other checks shared the VM during part of Remotion’s run.
+
+Across [six shorter projects](#remotion-project-benchmarks), `--native` rendered **2.8–12.6× faster** than Remotion with **90–95% lower peak PSS**. The Chrome-based `--fast` mode rendered **1.2–3.2× faster** with **26–55% lower peak PSS** and matched Remotion’s decoded video hashes on all six. These comparisons use medians of three runs after warm-up.
 
 ## Existing Remotion projects
 
@@ -165,6 +176,12 @@ Medians on the 8-vCPU Linux VM, with 50 ms between process-tree PSS samples. Hel
 | Vector | 4.706 s / 1,003.3 MiB | 1.450 s / 452.0 MiB | 0.399 s / 63.0 MiB | 0.9937 |
 | Cuts | 6.364 s / 1,458.9 MiB | 2.569 s / 852.2 MiB | 1.291 s / 110.4 MiB | 0.9958 |
 
+## Launch video benchmark
+
+We rendered the same vertical launch composition once per renderer. It combines animated SVG titles, two local video clips and stereo audio. The timer covered CLI startup through MP4 export, with 50 ms between process-tree PSS samples. Remotion used four workers and the veryfast preset. Both encoders used H.264 CRF 18.
+
+FFmpeg decoded all 840 frames of both exports and measured **0.99747 mean video SSIM**. Both MP4s contained 48 kHz stereo AAC. The native file was 13.2 MB and the Remotion file was 6.1 MB.
+
 ## Five-minute 4K stress test
 
 Build from source and install the benchmark dependencies above. The native TSX fixture animates 32 bars, a progress line, changing colors and a frame counter at 3840 × 2160. Each run renders five minutes of silent H.264 video, checks timing and dimensions with ffprobe, then decodes and counts every frame with FFmpeg.
@@ -181,8 +198,11 @@ Pass `--binary /path/to/bloodmotion` to test another build with its own adjacent
 | --- | ---: | ---: | ---: | ---: | ---: |
 | v0.2.0 | 30 | 9,000 | 183.546 s | 628.0 MiB | 28.2 MB |
 | Source | 30 | 9,000 | 56.712 s | 81.5 MiB | 45.1 MB |
-| Native | 60 | 18,000 | 128.117 s | 90.1 MiB | 78.5 MB |
+| Native (source build) | 60 | 18,000 | 128.117 s | 90.1 MiB | 78.5 MB |
+| Native (packaged build) | 60 | 18,000 | 157.625 s | 90.0 MiB | 78.5 MB |
 | Remotion 4.0.550 | 60 | 18,000 | 1,493.641 s | 3,201.0 MiB | 29.8 MB |
+
+The [benchmark summary](#benchmarks) uses the slower 4K60 run from the unpacked Linux build. Both native 4K60 runs produced byte-identical MP4s.
 
 These are single CLI runs on an 8-vCPU Intel Xeon Linux VM. The timer includes React evaluation and MP4 encoding. Verification runs after the timer stops. Memory is the highest sampled sum of process-tree PSS with a 100 ms wait between samples. PSS excludes temporary file storage and sampling can miss brief peaks. Drawing plans used about 26 MB of temporary space at 30 fps and 51 MB at 60 fps. FFmpeg measured 0.99986 mean SSIM across all 9,000 frame pairs against v0.2.0.
 
