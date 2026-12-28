@@ -115,6 +115,7 @@ export function layout(parent, style, fill) {
   if (background && radius) background.radius = radius;
   return {
     screenWidth: parent.screenWidth, screenHeight: parent.screenHeight, angle, zoom, radius,
+    stretchWidth: column && (style.display === 'flex' || (fill && style.display == null)) && !style.alignItems,
     transformed: parent.transformed || angle !== 0 || zoom !== 1,
     x: Math.round(x), y: Math.round(y), width, height,
     alpha: Math.round(parent.alpha * Math.min(1, Math.max(0, opacity))),

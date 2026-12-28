@@ -9,7 +9,8 @@ const ffmpeg = ['-nostdin', '-v', 'error', '-xerror', '-filter_threads', '1'];
 export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, resolveStyle, background}) {
   const dimensions = new Map();
   function naturalSize(src, style, parent) {
-    if (style.width != null && style.height != null) return;
+    if (parent.stretchWidth && style.position == null) style.width ??= parent.width;
+    if (style.width != null && style.height != null) return false;
     if (!dimensions.has(src)) {
       const info = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
         '-show_streams', '-of', 'json', src]);
@@ -23,10 +24,12 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
       dimensions.set(src, Math.abs(rotation % 180) === 90 ? {width: height, height: width} : {width, height});
     }
     const {width, height} = dimensions.get(src);
+    // Round only the inferred axis to the nearest I420 chroma boundary.
     if (style.width == null) {
-      style.width = style.height == null ? width : pixels(style.height, parent.height) * width / height;
+      style.width = style.height == null ? width : 2 * Math.round(pixels(style.height, parent.height) * width / height / 2);
     }
-    style.height ??= pixels(style.width, parent.width) * height / width;
+    style.height ??= 2 * Math.round(pixels(style.width, parent.width) * height / width / 2);
+    return pixels(style.width, parent.width) > width;
   }
 
   const tracks = [];
@@ -54,9 +57,10 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
     if (offset >= trimAfter || (kind === 'audio' && muted)) return null;
     let box;
     let fit;
+    let upscale = false;
     if (kind !== 'audio') {
       const {objectFit = 'fill', ...styles} = resolveStyle(className, style);
-      naturalSize(src, styles, parent);
+      upscale = naturalSize(src, styles, parent);
       fit = objectFit;
       // Video sound continues while the picture fades through zero opacity.
       box = layout(parent, styles, false);
@@ -73,7 +77,7 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
       else drawBox(draw(), box, '');
     }
     const sound = kind !== 'image' && !muted;
-    const key = JSON.stringify([src, kind, sound, volume, fit, box?.width, box?.height]);
+    const key = JSON.stringify([src, kind, sound, volume, fit, box?.width, box?.height, upscale]);
     // Continue a track only when both its source clock and output clock advance.
     // Matching consumes one entry, so identical simultaneous layers stay distinct.
     const index = previous.findIndex(t => t.key === key && (still || t.offset + t.length === offset));
@@ -84,7 +88,7 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
       if (tracks.length >= 64) throw new Error('Native limit: 64 media spans in total');
       if (!statSync(src).isFile()) throw new Error('Expected a local media file');
       track = {key, kind, src, sound, volume, start: frame, offset, length: 0,
-        width: box?.width, height: box?.height, fit};
+        width: box?.width, height: box?.height, fit, upscale};
       tracks.push(track);
     }
     if (box) {
@@ -165,8 +169,10 @@ function decodeArgs(track, fps) {
     if (seconds) seek.push('-ss', String(seconds), '-noaccurate_seek');
     filters.push('fps=' + fps + ':round=up', 'trim=start_pts=' + (offset % fps), 'setpts=PTS-STARTPTS');
   }
-  filters.push('format=yuva420p');
-  const scale = 'scale=' + width + ':' + height;
+  // For auto-sized enlargements interpolate in RGB like the browser before
+  // subsampling chroma. Keep ordinary and downscaled video in planar YUV.
+  filters.push(track.upscale ? 'format=rgba' : 'format=yuva420p');
+  const scale = 'scale=' + width + ':' + height + (track.upscale ? ':flags=bilinear' : '');
   if (fit === 'fill') filters.push(scale);
   else if (fit === 'contain') {
     filters.push(scale + ':force_original_aspect_ratio=decrease',
