@@ -85,8 +85,10 @@ function makeRuntime(project, inputProps, muted) {
       (fontWeight != null && ![600, 650, 700, 'bold'].includes(fontWeight));
     const unicode = strings.some(text => /[^ -~]/.test(text));
     const rich = heading || (strings.length > 0 && (strings.length !== items.length || systemFont || unicode));
-    const styles = rich ? {...style, fontFamily, fontWeight} : style;
-    if (rich && !fill && styles.height == null && styles.inset == null) {
+    const bottomLabel = strings.length && style.bottom != null && style.top == null;
+    const styles = rich || bottomLabel ? {...style} : style;
+    if ((rich || bottomLabel) && !fill && styles.height == null && styles.inset == null &&
+        (style.top == null || style.bottom == null)) {
       const size = pixels(style.fontSize ?? parent.size, parent.size);
       styles.height = Math.ceil(size * 1.15);
       if (heading && styles.bottom != null) styles.marginTop = -Math.round(size * 0.67);
