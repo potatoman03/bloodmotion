@@ -257,6 +257,27 @@ static int collect_plan(int fd, char *script, char *args) {
     return (int)count;
 }
 
+static int open_plan(void) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = getenv("TMP");
+    if (!dir || !*dir) dir = getenv("TEMP");
+    if (!dir || !*dir) dir = "/tmp";
+    char path[4096];
+    int length = snprintf(path, sizeof(path), "%s/bloodmotion-XXXXXX", dir);
+    if (length < 0 || (size_t)length >= sizeof(path)) return -1;
+    int fd = mkstemp(path);
+    if (fd < 0) return -1;
+    if (unlink(path)) {
+        close(fd);
+        return -1;
+    }
+    if (fd >= 3) return fd;
+    // Keep the inherited descriptor separate from the child's standard streams.
+    int copy = fcntl(fd, F_DUPFD, 3);
+    close(fd);
+    return copy;
+}
+
 int sf_bridge(const char *json, size_t length, int native_render) {
     char script[4096];
     ssize_t n = readlink("/proc/self/exe", script, sizeof(script) - 1);
@@ -271,15 +292,10 @@ int sf_bridge(const char *json, size_t length, int native_render) {
     if (!args) return -1;
     int result = -1;
     if (native_render) {
-        FILE *plan = tmpfile();
-        if (plan) {
-            // Pass an inheritable descriptor outside stdin, stdout and stderr.
-            int fd = fcntl(fileno(plan), F_DUPFD, 3);
-            fclose(plan);
-            if (fd >= 0) {
-                result = collect_plan(fd, script, args);
-                close(fd);
-            }
+        int fd = open_plan();
+        if (fd >= 0) {
+            result = collect_plan(fd, script, args);
+            close(fd);
         }
     } else {
         // Replace the process so Remotion keeps the terminal and exit code.
