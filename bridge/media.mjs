@@ -122,10 +122,18 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
       // Keep continuing layers in place even when their draw order changes.
       for (const track of current) {
         if (!track.firstDraw) continue;
-        let index = visuals.findIndex(queue => {
+        // Let a second decoder prepare the next small clip while encoding
+        // the previous one. Keep larger footage on a single buffer per layer.
+        const prefetch = track.kind === 'video' && track.width * track.height <= 1280 * 720;
+        let index = -1;
+        for (const [i, queue] of visuals.entries()) {
           const last = queue.at(-1);
-          return last.start + last.length <= frame;
-        });
+          const end = last.start + last.length;
+          if (end > frame) continue;
+          if (prefetch && end === frame && last.kind === 'video' && visuals.length === 1) continue;
+          index = i;
+          if (!prefetch || end < frame) break;
+        }
         if (index < 0) {
           if (visuals.length >= 8) throw new Error('Native limit: 8 simultaneous visual layers');
           index = visuals.push([]) - 1;
