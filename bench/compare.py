@@ -76,15 +76,20 @@ def check_portrait(folder):
     entry = folder / 'portrait.tsx'
     entry.write_text("""import {AbsoluteFill, Composition, OffthreadVideo, registerRoot} from 'remotion';
 import video from './portrait.mp4';
-const Scene = () => <AbsoluteFill style={{background: '#101133'}}>
-  <OffthreadVideo muted src={video} style={{position: 'absolute'}} />
+const Scene = ({stretch}) => <AbsoluteFill style={{background: '#101133'}}>
+  <OffthreadVideo muted src={video} style={stretch ? {} : {position: 'absolute'}} />
 </AbsoluteFill>;
-registerRoot(() => <Composition id="Portrait" component={Scene} width={640} height={640}
-  fps={24} durationInFrames={12} />);
+registerRoot(() => <>
+  <Composition id="Portrait" component={Scene} width={640} height={640}
+    fps={24} durationInFrames={12} defaultProps={{stretch: false}} />
+  <Composition id="Wide" component={Scene} width={3840} height={2160}
+    fps={24} durationInFrames={12} defaultProps={{stretch: true}} />
+</>);
 """)
-    for mode in ('native', 'fast'):
-        invoke('still', entry, 'Portrait', folder / (mode + '.png'), '--' + mode, '--frame=9')
-    assert compare(folder / 'native.png', folder / 'fast.png') > 0.99
+    for scene, minimum in [('Portrait', 0.99), ('Wide', 0.98)]:
+        for mode in ('native', 'fast'):
+            invoke('still', entry, scene, folder / (mode + '.png'), '--' + mode, '--frame=9')
+        assert compare(folder / 'native.png', folder / 'fast.png') > minimum
 
 
 def check_cut(entry):

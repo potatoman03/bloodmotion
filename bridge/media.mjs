@@ -20,8 +20,13 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
       // rotation through a tag instead of display matrix side data.
       const matrix = stream.side_data_list?.find(item => item.rotation != null);
       const rotation = Number(matrix?.rotation ?? stream.tags?.rotate ?? 0);
-      const {width, height} = stream;
-      dimensions.set(src, Math.abs(rotation % 180) === 90 ? {width: height, height: width} : {width, height});
+      const {width, height, color_space} = stream;
+      const rotated = Math.abs(rotation % 180) === 90;
+      dimensions.set(src, {
+        width: rotated ? height : width,
+        height: rotated ? width : height,
+        untaggedHD: !color_space && Math.max(width, height) >= 1280,
+      });
     }
     const {width, height} = dimensions.get(src);
     // Round only the inferred axis to the nearest I420 chroma boundary.
@@ -60,6 +65,7 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
     let upscale = false;
     if (kind !== 'audio') {
       const {objectFit = 'fill', ...styles} = resolveStyle(className, style);
+      const autoHeight = styles.height == null;
       upscale = naturalSize(src, styles, parent);
       fit = objectFit;
       // Video sound continues while the picture fades through zero opacity.
@@ -68,8 +74,14 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
         if (kind === 'video' && !muted) throw new Error('Use opacity to hide a video with audio');
         return null;
       }
-      if (!['contain', 'cover', 'fill'].includes(fit) ||
-          box.width % 2 || box.height % 2 || box.width > 4096 || box.height > 4096) {
+      if (!['contain', 'cover', 'fill'].includes(fit)) throw new Error('Use contain, cover or fill');
+      // Stretching a portrait clip across a landscape frame can put most
+      // rows below the canvas. Keep the natural aspect ratio and top edge.
+      if (autoHeight && box.height > box.screenHeight && box.y >= 0 && !box.transformed && !box.radius) {
+        box.height = box.screenHeight;
+        fit = 'crop-top';
+      }
+      if (box.width % 2 || box.height % 2 || box.width > 4096 || box.height > 4096) {
         throw new Error('Use even media dimensions up to 4096 and contain, cover or fill');
       }
       transformBox(parent, box);
@@ -88,7 +100,8 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
       if (tracks.length >= 64) throw new Error('Native limit: 64 media spans in total');
       if (!statSync(src).isFile()) throw new Error('Expected a local media file');
       track = {key, kind, src, sound, volume, start: frame, offset, length: 0,
-        width: box?.width, height: box?.height, fit, upscale};
+        width: box?.width, height: box?.height, fit, upscale,
+        untaggedHD: kind === 'video' && upscale && dimensions.get(src).untaggedHD};
       tracks.push(track);
     }
     if (box) {
@@ -171,10 +184,19 @@ function decodeArgs(track, fps) {
   }
   // For auto-sized enlargements interpolate in RGB like the browser before
   // subsampling chroma. Keep ordinary and downscaled video in planar YUV.
+  // Match the browser's HD fallback when FFmpeg has no input color matrix.
+  if (track.untaggedHD) filters.push('scale=in_color_matrix=bt709');
   filters.push(track.upscale ? 'format=rgba' : 'format=yuva420p');
-  const scale = 'scale=' + width + ':' + height + (track.upscale ? ':flags=bilinear' : '');
-  if (fit === 'fill') filters.push(scale);
-  else if (fit === 'contain') {
+  const flags = track.upscale ? ':flags=bilinear' : '';
+  const scale = 'scale=' + width + ':' + height + flags;
+  if (fit === 'crop-top') {
+    // Crop the source first to avoid allocating the full enlarged frame.
+    // Round up, then remove the spare rows after proportional scaling.
+    filters.push('crop=iw:ceil(iw*' + height + '/' + width + '):0:0:exact=1',
+      'scale=' + width + ':-2' + flags, 'crop=' + width + ':' + height + ':0:0');
+  } else if (fit === 'fill') {
+    filters.push(scale);
+  } else if (fit === 'contain') {
     filters.push(scale + ':force_original_aspect_ratio=decrease',
       'pad=' + width + ':' + height + ':(ow-iw)/2:(oh-ih)/2:black@0');
   } else {
