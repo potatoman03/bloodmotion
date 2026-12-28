@@ -1,5 +1,6 @@
 // Single-render backend. Render directly into the encoder's planar I420 buffer.
 #include <stdint.h>
+#include <string.h>
 #include <math.h>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -79,8 +80,7 @@ int sf_submit(void) {
 
 static int opacity = 255;
 
-// The media bridge supplies one pipe per local visual track. Keep just the
-// current YUVA420P frame for each track (one frame total for a still image).
+// Sequential clips share a pipe and one YUVA420P buffer per active layer.
 enum { MAX_SOURCES = 8 };
 static struct {
     uint8_t *pixels;
@@ -173,23 +173,31 @@ int sf_blit(int source, int reuse, int x, int y, int width, int height,
     int index = source - 1;
     size_t area = (size_t)width * height;
     size_t bytes = area * 5 / 2;
-    if (!sources[index].pixels) {
+    if (sources[index].width != width || sources[index].height != height) {
         if (reuse) return -1;
+        free(sources[index].pixels);
         sources[index].pixels = malloc(bytes);
         if (!sources[index].pixels) return -1;
         sources[index].width = width;
         sources[index].height = height;
     }
-    if (sources[index].width != width || sources[index].height != height) return -1;
     uint8_t *pixels = sources[index].pixels;
     if (!reuse && read_pixels(3 + index, pixels, bytes)) return -1;
 
+    if (!opacity) return 0;
     if (rotation || scale != 10000 || radius) {
         transformed_media(pixels, x, y, width, height, radius,
                           rotation * (M_PI / 180000.0), scale / 10000.0);
         return 0;
     }
+    if (x <= -width || x >= frame_width || y <= -height || y >= frame_height) return 0;
     const uint8_t *alpha = pixels + area * 3 / 2;
+    // Opaque footage can be copied directly. Check the decoded mask since
+    // even opaque sources can acquire transparent padding from object-fit.
+    uint8_t opaque = opacity;
+    if (opacity == 255) {
+        for (size_t i = 0; i < area; ++i) opaque &= alpha[i];
+    }
     for (int p = 0; p < 3; ++p) {
         int step = p == 0 ? 1 : 2;
         int stride = width / step;
@@ -201,6 +209,10 @@ int sf_blit(int source, int reuse, int x, int y, int width, int height,
             uint8_t *line = picture.img.plane[p] + (dy + row) * picture.img.i_stride[p];
             const uint8_t *mask = alpha + row * step * width;
             const uint8_t *src = pixels + row * stride;
+            if (opaque == 255) {
+                memcpy(line + (dx + start), src + start, end - start);
+                continue;
+            }
             for (int col = start; col < end; ++col) {
                 int a = mask[col * step];
                 if (p) {

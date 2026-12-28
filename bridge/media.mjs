@@ -76,21 +76,20 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
     if (index >= 0) {
       track = previous.splice(index, 1)[0];
     } else {
-      if (tracks.length >= 64 || (box && visuals.length >= 8)) {
-        throw new Error('Native limits: 8 visual media spans and 64 media spans in total');
-      }
+      if (tracks.length >= 64) throw new Error('Native limit: 64 media spans in total');
       if (!statSync(src).isFile()) throw new Error('Expected a local media file');
       track = {key, kind, src, sound, volume, start: frame, offset, length: 0,
         width: box?.width, height: box?.height, fit};
       tracks.push(track);
-      if (box) track.source = visuals.push(track);
     }
     if (box) {
       const {cx, cy, width, height, radius, alpha} = box;
-      draw().push({x: Math.round(cx - width / 2), y: Math.round(cy - height / 2),
+      const command = {x: Math.round(cx - width / 2), y: Math.round(cy - height / 2),
         width, height, radius, color: 0, source: track.source,
         rotation: Math.round((box.rotation % 360) * 1000), scale: Math.round(box.scale * 10000),
-        reuse: still && track.length > 0 ? 1 : 0, alpha});
+        reuse: still && track.length > 0 ? 1 : 0, alpha};
+      draw().push(command);
+      if (!track.source) track.firstDraw = command;
     }
     track.length++;
     current.push(track);
@@ -112,6 +111,25 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
       frame = i;
       previous = current;
       current = [];
+    },
+    end() {
+      // Only after rendering all layers do we know which old spans ended.
+      // Keep continuing layers in place even when their draw order changes.
+      for (const track of current) {
+        if (!track.firstDraw) continue;
+        let index = visuals.findIndex(queue => {
+          const last = queue.at(-1);
+          return last.start + last.length <= frame;
+        });
+        if (index < 0) {
+          if (visuals.length >= 8) throw new Error('Native limit: 8 simultaneous visual layers');
+          index = visuals.push([]) - 1;
+        }
+        visuals[index].push(track);
+        track.source = index + 1;
+        track.firstDraw.source = track.source;
+        delete track.firstDraw;
+      }
     },
     api: {
       staticFile: path => resolve('public', path.replace(/^\/+/, '')),
@@ -176,32 +194,45 @@ function mix(video, tracks, first, count, fps, output) {
 
 // The encoder reads one frame at a time from each pipe. Backpressure keeps
 // decoded movies off disk and prevents a long video from filling the JS heap.
-async function encode(ctx, tracks, fps, count, video) {
-  const children = [];
-  const pending = [];
+async function encode(ctx, queues, fps, count, video) {
+  const children = new Set();
+  let stopped = false;
   function start(program, args, stdio) {
     const child = spawn(program, args, {stdio});
-    children.push(child);
-    pending.push(new Promise((done, fail) => {
-      child.once('error', fail);
-      child.once('close', code => code === 0 ? done() : fail(new Error(program + ' failed with ' + code)));
-    }));
-    return child;
+    children.add(child);
+    const done = new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', code => {
+        children.delete(child);
+        if (code === 0) resolve();
+        else reject(new Error(program + ' failed with ' + code));
+      });
+    });
+    return {child, done};
   }
+  async function decode(queue, pipe) {
+    try {
+      for (const track of queue) {
+        if (stopped) return;
+        await start('ffmpeg', decodeArgs(track, fps), ['ignore', pipe, 'inherit']).done;
+      }
+    } finally {
+      pipe.destroy();
+    }
+  }
+  const pending = [];
   const fd = openSync('/proc/self/fd/' + ctx.planFd, 'r');
   try {
     if (readSync(fd, Buffer.alloc(4)) !== 4) throw new Error('Missing media plan');
-    // Give each decoder's output directly to the native encoder before
-    // yielding to Node's event loop. Never copy decoded video through JS.
-    const inputs = tracks.map(track =>
-      start('ffmpeg', decodeArgs(track, fps), ['ignore', 'pipe', 'inherit']).stdout);
-    start(ctx.binary, ['--media-stream', String(count), String(inputs.length), video],
-      [fd, 'inherit', 'inherit', ...inputs]);
-    for (const input of inputs) input.destroy();
+    const encoder = start(ctx.binary, ['--media-stream', String(count), String(queues.length), video],
+      [fd, 'inherit', 'inherit', ...queues.map(() => 'pipe')]);
+    pending.push(encoder.done);
+    queues.forEach((queue, i) => pending.push(decode(queue, encoder.child.stdio[i + 3])));
     await Promise.all(pending);
   } finally {
+    stopped = true;
     closeSync(fd);
-    for (const child of children) if (child.exitCode === null) child.kill();
+    for (const child of children) child.kill();
     await Promise.allSettled(pending);
   }
 }

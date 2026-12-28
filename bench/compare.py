@@ -14,7 +14,7 @@ from measure import BENCH, BUILD, ROOT, timed
 
 
 def media_project(folder):
-    for name in ('media.tsx', 'media.css', 'tracks.tsx'):
+    for name in ('media.tsx', 'media.css', 'tracks.tsx', 'cuts.tsx'):
         shutil.copy(BENCH / 'fixture' / name, folder)
     shutil.copy(BENCH / 'package.json', folder)
     (folder / 'node_modules').symlink_to(BENCH / 'node_modules', target_is_directory=True)
@@ -161,16 +161,16 @@ def run(entry, composition, modes, trials, media):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--entry', type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument('--entry', type=Path)
     parser.add_argument('--id')
     parser.add_argument('--native', action='store_true')
-    parser.add_argument('--tracks', action='store_true', help='Test timed tracks and cross-rate cuts')
+    source.add_argument('--tracks', action='store_true', help='Test timed tracks and cross-rate cuts')
+    source.add_argument('--cuts', action='store_true', help='Test twelve sequential clips with a persistent overlay')
     parser.add_argument('--trials', type=int, default=3)
     args = parser.parse_args()
     if bool(args.entry) != bool(args.id) or args.trials < 1:
         parser.error('Specify --entry and --id together, and at least one trial')
-    if args.entry and args.tracks:
-        parser.error('Use --tracks with the generated project')
     BUILD.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         entry = args.entry.resolve() if args.entry else media_project(Path(tmp))
@@ -178,9 +178,12 @@ if __name__ == '__main__':
         if args.tracks:
             entry = entry.with_name('tracks.tsx')
             composition = 'Tracks'
+        if args.cuts:
+            entry = entry.with_name('cuts.tsx')
+            composition = 'Cuts'
         modes = ['remotion', 'fast']
         if args.native:
             modes.append('native')
-        run(entry, composition, modes, args.trials, not args.entry)
+        run(entry, composition, modes, args.trials, not args.entry and not args.cuts)
         if args.tracks and args.native:
             check_cut(entry)

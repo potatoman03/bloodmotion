@@ -187,6 +187,7 @@ function makeRuntime(project, inputProps, muted) {
       const markup = renderToStaticMarkup(h(Time.Provider, {value: time},
         h(Box.Provider, {value: box}, h(config.component, config.props))));
       if (markup.trim()) throw new Error('Unsupported DOM output');
+      media.end();
       return commands;
     },
   };
