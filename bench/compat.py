@@ -74,7 +74,15 @@ def check(folder):
     run('clip', ENTRY, 'BrowserOnly', clip)
     run('clip', ENTRY, 'BrowserOnly', clip, fail=True)
     inspect(clip / 'clip.mp4', 640, 360, 30, 30)
-    run('render', ENTRY, 'Square', native, '--native')
+    # Match Node's lexical path resolution even if a symlink precedes '..'.
+    nested = folder / 'other' / 'nested'
+    nested.mkdir(parents=True)
+    link = folder / 'link'
+    link.symlink_to(nested)
+    protected = nested.parent / native.name
+    protected.write_bytes(b'original')
+    run('render', ENTRY, 'Square', link / '..' / native.name, '--native')
+    assert protected.read_bytes() == b'original'
     inspect(native, 720, 720, 30, 60)
 
     # Use the same dependencies as bench without another network install.

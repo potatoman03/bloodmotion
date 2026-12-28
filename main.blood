@@ -205,7 +205,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             return 1
         }
         if count == 0 { return 0 }
-        provide { Canvas } { return render_stream(count.to_u64(), args[3]) }
+        provide { Canvas } { return render_stream(count.to_u64(), std.path.normalize(args[3])) }
     }
     if args.len() == 3 && args[0] == "--frame-plan" && args[2].ends_with(".mp4") {
         provide { Canvas } { return render_plan(args[1], args[2]) }
