@@ -94,10 +94,6 @@ export function layout(parent, style, fill) {
   if (!Number.isFinite(opacity)) throw new Error('Invalid opacity');
   if (style.position && style.position !== 'absolute') throw new Error('Expected absolute positioning');
   if (style.display && !['flex', 'block'].includes(style.display)) throw new Error('Unsupported display');
-  if (style.fontFamily && style.fontFamily !== 'Geist') throw new Error('Native text uses Geist');
-  if (style.fontWeight && ![600, 650, 700, 'bold'].includes(style.fontWeight)) {
-    throw new Error('Native text uses Geist semibold');
-  }
   const [left, width] = bounds(style.left ?? style.inset, style.right ?? style.inset, style.width, parent.width);
   const [top, height] = bounds(style.top ?? style.inset, style.bottom ?? style.inset, style.height, parent.height);
   const [dx, dy, angle, zoom] = transforms(style, width, height);
@@ -124,6 +120,8 @@ export function layout(parent, style, fill) {
     alpha: Math.round(parent.alpha * Math.min(1, Math.max(0, opacity))),
     background,
     color: style.color == null ? parent.color : color(style.color),
+    fontFamily: style.fontFamily ?? parent.fontFamily,
+    fontWeight: style.fontWeight ?? parent.fontWeight,
     size: Math.round(pixels(style.fontSize ?? parent.size, parent.size)),
     align: align === 'center' ? 2 : ['right', 'flex-end'].includes(align) ? 1 : 0,
     centered: vertical === 'center',

@@ -79,10 +79,13 @@ function makeRuntime(project, inputProps, muted) {
     style = runtime.styles(className, style);
     const items = React.Children.toArray(children);
     const strings = items.filter(item => typeof item === 'string' || typeof item === 'number');
-    const systemFont = style.fontFamily && style.fontFamily !== 'Geist';
+    const fontFamily = style.fontFamily ?? parent.fontFamily;
+    const fontWeight = style.fontWeight ?? parent.fontWeight;
+    const systemFont = (fontFamily && fontFamily !== 'Geist') ||
+      (fontWeight != null && ![600, 650, 700, 'bold'].includes(fontWeight));
     const unicode = strings.some(text => /[^ -~]/.test(text));
     const rich = heading || (strings.length > 0 && (strings.length !== items.length || systemFont || unicode));
-    const styles = rich ? {...style, fontFamily: undefined, fontWeight: undefined} : style;
+    const styles = rich ? {...style, fontFamily, fontWeight} : style;
     if (rich && !fill && styles.height == null && styles.inset == null) {
       const size = pixels(style.fontSize ?? parent.size, parent.size);
       styles.height = Math.ceil(size * 1.15);
@@ -94,7 +97,7 @@ function makeRuntime(project, inputProps, muted) {
       transformBox(parent, box);
       if (box.background) vectors.background(box);
       if (rich || strings.length) {
-        vectors.inlineText(box, items, style, heading);
+        vectors.inlineText(box, items, {...style, fontFamily, fontWeight}, heading);
         return null;
       }
     }
