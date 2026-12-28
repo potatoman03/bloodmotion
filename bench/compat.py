@@ -34,6 +34,23 @@ def compare(first, second):
     assert score > 0.97
 
 
+def check_partial_render(project, output):
+    # Throw after a complete batch has been written to the plan.
+    entry = project / 'failure.jsx'
+    entry.write_text("""import {AbsoluteFill, Composition, registerRoot, useCurrentFrame} from 'remotion';
+function LateError() {
+  if (useCurrentFrame() === 50) throw new Error('late frame error');
+  return <AbsoluteFill style={{background: '#cc5511'}} />;
+}
+registerRoot(() => <Composition id="LateError" component={LateError}
+  width={320} height={180} fps={30} durationInFrames={67} />);
+""")
+    before = output.read_bytes()
+    assert 'late frame error' in run('render', entry, 'LateError', output, '--native', fail=True)
+    assert output.read_bytes() == before
+    assert not list(output.parent.glob(output.name + '.tmp.*'))
+
+
 def check(folder):
     props = folder / 'custom props.json'
     props.write_text(json.dumps({'title': 'One take.', 'seconds': 5}))
@@ -48,6 +65,9 @@ def check(folder):
     assert 'Unsupported' in run('render', ENTRY, 'BrowserOnly', native, '--native', fail=True)
     assert 'Unknown composition' in run('render', ENTRY, 'Missing', native, '--native', fail=True)
     assert native.read_bytes() == before
+    native_clip = folder / 'NativeGuest'
+    run('clip', ENTRY, 'Reel', native_clip, '--native', '--props', props)
+    assert (native_clip / 'clip.mp4').read_bytes() == before
     clip = folder / 'Guest'
     run('clip', ENTRY, 'BrowserOnly', clip, '--native', fail=True)
     assert not clip.exists()
@@ -63,6 +83,7 @@ def check(folder):
     run('export', film, project)
     run('export', film, project, fail=True)
     (project / 'node_modules').symlink_to(ROOT / 'bench/node_modules', target_is_directory=True)
+    check_partial_render(project, native)
     run(film, native)
     run('render', project / 'index.jsx', 'Bloodmotion', browser, '--native')
     assert native.read_bytes() == browser.read_bytes()

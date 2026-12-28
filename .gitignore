@@ -10,4 +10,5 @@
 /build/
 /bench/node_modules/
 /bench/.cache/
+/bench/__pycache__/
 *.mp4

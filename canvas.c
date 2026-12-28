@@ -1,6 +1,10 @@
 // Single-render backend. Render directly into the encoder's planar I420 buffer.
 #include <stdint.h>
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <x264.h>
 #include "build/font.h"
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -98,7 +102,12 @@ int sf_start(const char *path, size_t length, int width, int height, int fps) {
     config.i_csp = X264_CSP_I420;
     config.i_fps_num = frame_rate;
     config.i_fps_den = 1;
-    config.i_threads = 4;
+    config.b_vfr_input = 0; // Fixed frame spacing needs no pending timing frame.
+    // Flat graphics use integer motion vectors. Avoid allocating filtered
+    // reference planes for subpixel search and weighted prediction.
+    config.analyse.i_subpel_refine = 0;
+    config.analyse.i_weighted_pred = X264_WEIGHTP_NONE;
+    config.i_threads = 3;
     config.rc.i_lookahead = 0;
     config.i_sync_lookahead = 0;
     config.rc.b_mb_tree = 0;
@@ -108,6 +117,15 @@ int sf_start(const char *path, size_t length, int width, int height, int fps) {
     config.b_repeat_headers = 0;
     config.rc.i_rc_method = X264_RC_CRF;
     config.rc.f_rf_constant = 18;
+    if (width * height > 1920 * 1080) {
+        // Share one frame across workers above 1080p. Fixed QP avoids the
+        // low-resolution analysis buffers required by CRF and scene cuts.
+        config.b_sliced_threads = 1;
+        config.i_threads = 6;
+        config.i_scenecut_threshold = 0;
+        config.rc.i_rc_method = X264_RC_CQP;
+        config.rc.i_qp_constant = 14;
+    }
     if (x264_picture_alloc(&picture, config.i_csp, frame_width, frame_height)) return sf_finish(0);
     encoder = x264_encoder_open(&config);
     mux = MP4E_open(0, 0, output, write_at);
@@ -216,8 +234,30 @@ void sf_text(const unsigned char *text, size_t length, int x, int y, int size,
     }
 }
 
-// Replace the CLI process so Remotion keeps the terminal, signals and exit code.
-int sf_bridge(const char *json, size_t length) {
+// Keep the anonymous plan on disk so Node can exit before x264 allocates
+// its frame buffers. An empty file means the timeline adapter rendered directly.
+static int collect_plan(int fd, char *script, char *args) {
+    char descriptor[16];
+    snprintf(descriptor, sizeof(descriptor), "%d", fd);
+    // Prefer frequent young-generation collections over retaining old React trees.
+    char *argv[] = {"node", "--optimize-for-size", "--max-semi-space-size=2",
+                    script, args, descriptor, NULL};
+    extern char **environ;
+    pid_t child;
+    if (posix_spawnp(&child, "node", NULL, NULL, argv, environ)) return -1;
+    int status;
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR) return -1;
+    if (!WIFEXITED(status) || WEXITSTATUS(status)) return -2;
+    if (lseek(fd, 0, SEEK_END) == 0) return 0;
+    if (lseek(fd, 0, SEEK_SET) < 0) return -1;
+    uint32_t count;
+    if (read(fd, &count, sizeof(count)) != sizeof(count) || !count || count > 18000) return -1;
+    if (dup2(fd, STDIN_FILENO) < 0) return -1;
+    return (int)count;
+}
+
+int sf_bridge(const char *json, size_t length, int native_render) {
     char script[4096];
     ssize_t n = readlink("/proc/self/exe", script, sizeof(script) - 1);
     if (n < 0) return -1;
@@ -229,7 +269,22 @@ int sf_bridge(const char *json, size_t length) {
     if (access(script, R_OK)) return -1;
     char *args = strndup(json, length);
     if (!args) return -1;
-    execlp("node", "node", script, args, (char *)NULL);
+    int result = -1;
+    if (native_render) {
+        FILE *plan = tmpfile();
+        if (plan) {
+            // Pass an inheritable descriptor outside stdin, stdout and stderr.
+            int fd = fcntl(fileno(plan), F_DUPFD, 3);
+            fclose(plan);
+            if (fd >= 0) {
+                result = collect_plan(fd, script, args);
+                close(fd);
+            }
+        }
+    } else {
+        // Replace the process so Remotion keeps the terminal and exit code.
+        execlp("node", "node", script, args, (char *)NULL);
+    }
     free(args);
-    return -1;
+    return result;
 }

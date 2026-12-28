@@ -66,6 +66,9 @@ async function main([command, input, ...args]) {
     }
     if (!options.includes('--native')) options.push('--codec=h264');
     const {exportClip} = await import('./clip.mjs');
+    if (options.includes('--native')) {
+      return exportClip(positional[1], path => run(binary, ['render', entry, positional[0], path, ...options]));
+    }
     return exportClip(positional[1], path => execute({
       command: 'render', project, cwd, entry, positional: [positional[0], path], options,
     }));
@@ -76,7 +79,7 @@ async function main([command, input, ...args]) {
 async function execute({command, project, cwd, entry, positional, options}) {
   if (options.includes('--native')) {
     const {nativeProject} = await import('./native.mjs');
-    return nativeProject({binary, project, cwd, entry, positional, options});
+    return nativeProject({binary, planFd: Number(process.argv[3]), project, cwd, entry, positional, options});
   }
   let cli;
   try {

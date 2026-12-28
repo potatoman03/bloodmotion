@@ -1,7 +1,7 @@
 namespace bloodmotion
 
 priv extern service Bridge {
-    fn launch(args: [u8]) -> i32 = "sf_bridge"
+    fn launch(args: [u8], native_render: i32) -> i32 = "sf_bridge"
 }
 
 priv extern service Canvas {
@@ -191,11 +191,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return 0
     }
     if args.len() >= 2 && (args[0] == "compositions" || args[0] == "render" || args[0] == "export" || args[0] == "clip") {
-        provide { Bridge } {
-            let _ = Bridge.launch(std.json.encode(args))
+        let native_render: i32 = 0
+        if args[0] == "render" && args.len() >= 5 {
+            for i in 4..args.len() {
+                if args[i] == "--native" { native_render = 1 }
+            }
         }
-        std.sys.Stdio.eprintln("Cannot start the Remotion bridge. Keep bridge/ beside the binary and install Node.js.")
-        return 1
+        let count = provide { Bridge } { Bridge.launch(std.json.encode(args), native_render) }
+        if count < 0 {
+            if count == -1 {
+                std.sys.Stdio.eprintln("Cannot start the Remotion bridge or read its plan. Check bridge/, Node.js and temporary storage.")
+            }
+            return 1
+        }
+        if count == 0 { return 0 }
+        provide { Canvas } { return render_stream(count.to_u64(), args[3]) }
     }
     if args.len() == 3 && args[0] == "--frame-plan" && args[2].ends_with(".mp4") {
         provide { Canvas } { return render_plan(args[1], args[2]) }

@@ -17,18 +17,19 @@ function readProps(options) {
 }
 
 // Evaluate trusted project code in Node. Keep the project's React and Remotion math helpers.
-function loadProject({project, entry, cwd}, runtime) {
+async function loadProject({project, entry, cwd}, runtime) {
   let esbuild;
   try {
     esbuild = project('esbuild');
   } catch {
     throw new Error('Install esbuild in the Remotion project to use --native');
   }
-  const bundle = esbuild.buildSync({
+  const bundle = await esbuild.build({
     absWorkingDir: cwd, entryPoints: [entry], platform: 'node', format: 'cjs',
     bundle: true, packages: 'external', write: false, logLevel: 'silent',
     jsx: 'automatic', jsxImportSource: 'bloodmotion-jsx',
   });
+  await esbuild.stop?.();
   if (bundle.outputFiles.length !== 1) throw new Error('External styles/assets require Remotion');
   const local = createRequire(entry);
   function load(name) {
@@ -155,6 +156,22 @@ async function resolveComposition(item, inputProps) {
   return config;
 }
 
+// The parent owns an anonymous temporary file. Write the declared frame
+// count followed by newline-delimited batches, bounding both JSON heaps.
+function writePlan(fd, runtime, config) {
+  const {width, height, fps, durationInFrames} = config;
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(durationInFrames);
+  writeFileSync(fd, header);
+  const batchSize = 32;
+  for (let start = 0; start < durationInFrames; start += batchSize) {
+    const frames = [];
+    const end = Math.min(start + batchSize, durationInFrames);
+    for (let i = start; i < end; i++) frames.push(runtime.draw(config, i));
+    writeFileSync(fd, JSON.stringify({width, height, fps, frames}) + '\n');
+  }
+}
+
 export async function nativeProject(ctx) {
   const [id, output] = ctx.positional;
   if (output && !output.endsWith('.mp4')) throw new Error('Native output must end in .mp4');
@@ -162,7 +179,7 @@ export async function nativeProject(ctx) {
   // Match the working directory of the project's CLI for relative asset reads.
   process.chdir(ctx.cwd);
   const runtime = makeRuntime(ctx.project, inputProps);
-  loadProject(ctx, runtime);
+  await loadProject(ctx, runtime);
   const compositions = runtime.discover();
   if (!id) {
     for (const item of compositions.values()) {
@@ -177,21 +194,17 @@ export async function nativeProject(ctx) {
   // Projects exported before the rename use the original adapter property.
   const adapter = config.component?.bloodmotionTimeline ?? config.component?.splitframeTimeline;
   const timeline = adapter?.(config.props);
+  if (!timeline) return writePlan(ctx.planFd, runtime, config);
+
+  const length = timeline.scenes.reduce((sum, scene) => sum + scene.frames, 0);
+  if (width !== 1280 || height !== 720 || fps !== 30 || durationInFrames !== length) {
+    throw new Error('Bloodmotion timelines require matching duration and 1280x720 at 30fps');
+  }
   const dir = mkdtempSync(join(tmpdir(), 'bloodmotion-'));
   try {
     const path = join(dir, 'input.json');
-    if (timeline) {
-      const length = timeline.scenes.reduce((sum, scene) => sum + scene.frames, 0);
-      if (width !== 1280 || height !== 720 || fps !== 30 || durationInFrames !== length) {
-        throw new Error('Bloodmotion timelines require matching duration and 1280x720 at 30fps');
-      }
-      writeFileSync(path, JSON.stringify(timeline));
-    } else {
-      const frames = Array.from({length: durationInFrames}, (_, i) => runtime.draw(config, i));
-      writeFileSync(path, JSON.stringify({width, height, fps, frames}));
-    }
-    const args = timeline ? [path, output] : ['--frame-plan', path, output];
-    const result = spawnSync(ctx.binary, args, {stdio: 'inherit'});
+    writeFileSync(path, JSON.stringify(timeline));
+    const result = spawnSync(ctx.binary, [path, output], {stdio: 'inherit'});
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
   } finally {
