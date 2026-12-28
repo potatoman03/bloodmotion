@@ -12,10 +12,15 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
     if (style.width != null && style.height != null) return;
     if (!dimensions.has(src)) {
       const info = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
-        '-show_entries', 'stream=width,height', '-of', 'json', src]);
+        '-show_streams', '-of', 'json', src]);
       const stream = JSON.parse(info).streams[0];
       if (!stream?.width || !stream.height) throw new Error('Unable to read media dimensions');
-      dimensions.set(src, stream);
+      // FFmpeg autorotates before the scale filter. Older containers expose
+      // rotation through a tag instead of display matrix side data.
+      const matrix = stream.side_data_list?.find(item => item.rotation != null);
+      const rotation = Number(matrix?.rotation ?? stream.tags?.rotate ?? 0);
+      const {width, height} = stream;
+      dimensions.set(src, Math.abs(rotation % 180) === 90 ? {width: height, height: width} : {width, height});
     }
     const {width, height} = dimensions.get(src);
     if (style.width == null) {
