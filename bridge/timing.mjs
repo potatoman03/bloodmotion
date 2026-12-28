@@ -57,9 +57,14 @@ export function timing(React, Time, Element) {
   }
   Loop.useLoop = () => React.useContext(Iteration);
 
+  function flattenScenes(children) {
+    return React.Children.toArray(children).flatMap(item =>
+      item.type === React.Fragment ? flattenScenes(item.props.children) : [item]);
+  }
+
   function Series({children, ...props}) {
     let start = 0;
-    const items = React.Children.toArray(children);
+    const items = flattenScenes(children);
     const scenes = items.map((item, index) => {
       if (item.type !== Series.Sequence) throw new Error('Expected Series.Sequence inside Series');
       const {durationInFrames, offset = 0, playbackRate = 1, ...rest} = item.props;
@@ -69,7 +74,7 @@ export function timing(React, Time, Element) {
       }
       const from = start + offset;
       start = from + durationInFrames / playbackRate;
-      return h(Sequence, {...rest, key: item.key, playbackRate, durationInFrames, from});
+      return h(Sequence, {...rest, key: index, playbackRate, durationInFrames, from});
     });
     return h(Sequence, {layout: 'none', ...props}, scenes);
   }
