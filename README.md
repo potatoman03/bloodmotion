@@ -12,14 +12,16 @@ Run `./build.sh` first when working from source. See [Rebuild](#rebuild) for pre
 
 ## Benchmarks
 
-**Bloodmotion rendered a five-minute 4K60 chart in 2 min 38 s.** Remotion took 24 min 54 s. Both rendered the same 18,000 frames on an 8-vCPU Linux VM.
+**Bloodmotion used 92.9–97.2% less sampled peak memory on the four compositions below.** Speed varied by scene. Native rendering was 9.5× faster on the 4K60 chart, while Remotion was 2.1× faster on the 30-second launch film.
 
-| Composition | Bloodmotion `--native` | Remotion CLI | Speedup | Peak memory reduction |
+| Composition | Bloodmotion `--native` | Remotion CLI | Faster renderer | Native memory savings |
 | --- | ---: | ---: | ---: | ---: |
-| [5 min chart, 3840 × 2160 at 60 fps](#five-minute-4k-stress-test) | 157.63 s / 90.0 MiB | 1,493.64 s / 3,201.0 MiB | **9.5×** | **97.2%** |
-| [28 s launch video, 1080 × 1920 at 30 fps](#launch-video-benchmark) | 25.02 s / 210.3 MiB | 37.78 s / 2,967.4 MiB | **1.51×** | **92.9%** |
+| [5 min chart, 4K60](#five-minute-4k-stress-test) | 157.63 s / 90.0 MiB | 1,493.64 s / 3,201.0 MiB | Bloodmotion **9.5×** | **97.2%** |
+| [28 s vertical launch video](#launch-video-benchmark) | 25.02 s / 210.3 MiB | 37.78 s / 2,967.4 MiB | Bloodmotion **1.51×** | **92.9%** |
+| [10 s waveform, M5 Pro](#m5-pro-benchmarks) | 1.65 s / 77.2 MiB | 8.30 s / 1,842.3 MiB | Bloodmotion **5.02×** | **95.8%** |
+| [30 s launch film, M5 Pro](#m5-pro-benchmarks) | 86.34 s / 279.6 MiB | 41.04 s / 5,620.7 MiB | Remotion **2.10×** | **95.0%** |
 
-Each cell shows CLI wall time and sampled peak process-tree memory (PSS) for one run. These tests used builds newer than v0.2.0. The 4K encoders used different quality settings, and other checks shared the VM during part of Remotion’s run.
+The table shows CLI wall time and sampled peak process-tree memory (PSS). The first two rows are single runs on an 8-vCPU Linux VM. The last two show medians of five runs in Linux ARM64 containers on a shared M5 Pro. Ratios use unrounded timings. These tests used builds newer than v0.2.0. The 4K encoders used different quality settings, and other checks shared the VM during part of Remotion’s run.
 
 Across [six shorter projects](#remotion-project-benchmarks), `--native` rendered **2.8–12.6× faster** than Remotion with **90–95% lower peak PSS**. The Chrome-based `--fast` mode rendered **1.2–3.2× faster** with **26–55% lower peak PSS** and matched Remotion’s decoded video hashes on all six. These comparisons use medians of three runs after warm-up.
 
@@ -178,9 +180,20 @@ Medians on the 8-vCPU Linux VM, with 50 ms between process-tree PSS samples. Hel
 
 ## Launch video benchmark
 
-We rendered the same vertical launch composition once per renderer. It combines animated SVG titles, two local video clips and stereo audio. The timer covered CLI startup through MP4 export, with 50 ms between process-tree PSS samples. Remotion used four workers and the veryfast preset. Both encoders used H.264 CRF 18.
+We rendered the same vertical launch composition (1080 × 1920 at 30 fps) once per renderer. It combines animated SVG titles, two local video clips and stereo audio. The timer covered CLI startup through MP4 export, with 50 ms between process-tree PSS samples. Remotion used four workers and the veryfast preset. Both encoders used H.264 CRF 18.
 
 FFmpeg decoded all 840 frames of both exports and measured **0.99747 mean video SSIM**. Both MP4s contained 48 kHz stereo AAC. The native file was 13.2 MB and the Remotion file was 6.1 MB.
+
+## M5 Pro benchmarks
+
+On a shared Apple M5 Pro, Docker Desktop exposed 18 logical CPUs to Debian 12 ARM64. Bloodmotion `f94007e` used `--native` and Remotion 4.0.550 used four Chromium workers. Both exported H.264 at CRF 18 and 1920 × 1080 at 30 fps. Each renderer warmed up once before five timed runs per composition. PSS sampling used a 50 ms interval. FFmpeg verified the outputs after timing.
+
+| Composition | Native time range | Remotion time range | Native MP4 | Remotion MP4 | Mean video SSIM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pulse, 300 frames | 1.58–1.72 s | 7.52–8.51 s | 1.84 MB | 2.42 MB | 0.99196 |
+| Launch, 900 frames | 81.52–148.93 s | 36.87–49.38 s | 22.1 MB | 15.4 MB | 0.98528 |
+
+Pulse is a silent waveform animation. Launch combines animated SVG gradients, embedded videos and stereo audio. Bloodmotion finished first in all five Pulse trials. Remotion finished first in all five Launch trials.
 
 ## Five-minute 4K stress test
 
