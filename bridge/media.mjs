@@ -79,6 +79,9 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
         return null;
       }
       if (!['contain', 'cover', 'fill'].includes(fit)) throw new Error('Use contain, cover or fill');
+      // An untransformed background covers the original CSS box, even
+      // when only the top of the decoded image is needed.
+      if (!box.transformed) drawBox(draw(), box, '');
       // Stretching a portrait clip across a landscape frame can put most
       // rows below the canvas. Keep the natural aspect ratio and top edge.
       if (autoHeight && box.height > box.screenHeight && box.y >= 0 && !box.transformed && !box.radius) {
@@ -90,7 +93,6 @@ export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, r
       }
       transformBox(parent, box);
       if (box.background && box.transformed) background(box);
-      else drawBox(draw(), box, '');
     }
     const sound = kind !== 'image' && !muted;
     const key = JSON.stringify([src, kind, sound, volume, fit, box?.width, box?.height, upscale]);

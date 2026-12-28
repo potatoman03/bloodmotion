@@ -73,9 +73,16 @@ def check_portrait(folder):
     # The display matrix changes the intrinsic size from 640x360 to 360x640.
     subprocess.run(['ffmpeg', '-v', 'error', '-i', folder / 'source.mp4', '-c', 'copy',
                     '-metadata:s:v:0', 'rotate=90', folder / 'portrait.mp4'], check=True)
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                    'color=black@0:size=100x400,format=rgba', '-frames:v', '1',
+                    folder / 'clear.png'], check=True)
     entry = folder / 'portrait.tsx'
-    entry.write_text("""import {AbsoluteFill, Composition, OffthreadVideo, registerRoot} from 'remotion';
+    entry.write_text("""import {AbsoluteFill, Composition, Img, OffthreadVideo, registerRoot} from 'remotion';
 import video from './portrait.mp4';
+import clear from './clear.png';
+const Gradient = () => <AbsoluteFill>
+  <Img src={clear} style={{background: 'linear-gradient(#ffffff,#000000)'}} />
+</AbsoluteFill>;
 const Scene = ({stretch}) => <AbsoluteFill style={{background: '#101133'}}>
   <OffthreadVideo muted src={video} style={stretch ? {} : {position: 'absolute'}} />
 </AbsoluteFill>;
@@ -84,9 +91,11 @@ registerRoot(() => <>
     fps={24} durationInFrames={12} defaultProps={{stretch: false}} />
   <Composition id="Wide" component={Scene} width={3840} height={2160}
     fps={24} durationInFrames={12} defaultProps={{stretch: true}} />
+  <Composition id="Gradient" component={Gradient} width={640} height={640}
+    fps={24} durationInFrames={12} />
 </>);
 """)
-    for scene, minimum in [('Portrait', 0.99), ('Wide', 0.98)]:
+    for scene, minimum in [('Portrait', 0.99), ('Wide', 0.98), ('Gradient', 0.99)]:
         for mode in ('native', 'fast'):
             invoke('still', entry, scene, folder / (mode + '.png'), '--' + mode, '--frame=9')
         assert compare(folder / 'native.png', folder / 'fast.png') > minimum
