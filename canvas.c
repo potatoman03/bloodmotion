@@ -1,4 +1,5 @@
 // Single-render backend. Render directly into the encoder's planar I420 buffer.
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
@@ -6,6 +7,8 @@
 #include <unistd.h>
 #include <errno.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -228,7 +231,10 @@ int sf_blit(int source, int reuse, int x, int y, int width, int height,
     return 0;
 }
 
+static void drain_svg_jobs(void);
+
 int sf_finish(int success) {
+    drain_svg_jobs();
     for (int i = 0; i < source_count; ++i) free(sources[i].pixels);
     while (success && encoder && x264_encoder_delayed_frames(encoder))
         if (encode(NULL)) success = 0;
@@ -375,31 +381,139 @@ static void blend_svg(const uint8_t *data, int x, int y, int width, int height) 
     }
 }
 
-int sf_svg(const uint8_t *xml, size_t length, int x, int y, int width, int height) {
-    if (x < 0 || y < 0 || width <= 0 || height <= 0 || (x|y|width|height) & 1 ||
-        x + width > frame_width || y + height > frame_height) return -1;
-    if (init_svg()) {
-        fprintf(stderr, "Install librsvg 2.46+ for native vectors or retry without --native.\n");
-        return -1;
-    }
+static int raster_svg(const uint8_t *xml, size_t length, int width, int height, uint8_t *data) {
     void *handle = svg.load(xml, length, NULL);
     if (!handle) return -1;
-    uint8_t *data = calloc((size_t)width * height, 4);
-    if (!data) {
-        svg.unref(handle);
-        return -1;
-    }
     void *surface = svg.surface(data, 0, width, height, width * 4);
     void *context = svg.create(surface);
     Viewport viewport = {0, 0, width, height};
     int ok = svg.render(handle, context, &viewport, NULL) && !svg.status(context);
     svg.destroy(context);
     svg.flush(surface);
-    if (ok) blend_svg(data, x, y, width, height);
     svg.release(surface);
     svg.unref(handle);
-    free(data);
     return ok ? 0 : -1;
+}
+
+// One reusable surface per worker. Only the calling thread touches picture.
+// Each worker owns its librsvg handle and Cairo context for a single draw.
+enum { SVG_SLOTS = 6 };
+typedef struct {
+    pthread_t thread;
+    pthread_cond_t changed;
+    int started, pending, stop, status;
+    uint8_t *xml, *pixels;
+    size_t length, capacity;
+    int width, height;
+} SvgJob;
+static SvgJob jobs[SVG_SLOTS];
+static pthread_mutex_t svg_lock = PTHREAD_MUTEX_INITIALIZER;
+static int svg_slots;
+
+uint64_t sf_svg_depth(void) {
+    if (!svg_slots) {
+        cpu_set_t available;
+        long cpus = sched_getaffinity(0, sizeof(available), &available) == 0
+            ? CPU_COUNT(&available) : sysconf(_SC_NPROCESSORS_ONLN);
+        svg_slots = cpus > 0 && cpus < SVG_SLOTS ? cpus : SVG_SLOTS;
+    }
+    return svg_slots > 1 ? svg_slots : 0;
+}
+
+static void *draw_svg_jobs(void *arg) {
+    SvgJob *job = arg;
+    pthread_mutex_lock(&svg_lock);
+    for (;;) {
+        while (!job->pending && !job->stop) pthread_cond_wait(&job->changed, &svg_lock);
+        if (job->stop) break;
+        pthread_mutex_unlock(&svg_lock);
+
+        memset(job->pixels, 0, (size_t)job->width * job->height * 4);
+        int status = raster_svg(job->xml, job->length, job->width, job->height, job->pixels);
+
+        pthread_mutex_lock(&svg_lock);
+        job->status = status;
+        job->pending = 0;
+        pthread_cond_signal(&job->changed);
+    }
+    pthread_mutex_unlock(&svg_lock);
+    return NULL;
+}
+
+static void drain_svg_jobs(void) {
+    for (int i = 0; i < SVG_SLOTS; ++i) {
+        SvgJob *job = &jobs[i];
+        if (!job->started) continue;
+        pthread_mutex_lock(&svg_lock);
+        job->stop = 1;
+        pthread_cond_signal(&job->changed);
+        pthread_mutex_unlock(&svg_lock);
+        pthread_join(job->thread, NULL);
+        pthread_cond_destroy(&job->changed);
+        free(job->xml);
+        free(job->pixels);
+    }
+}
+
+void sf_prepare_svg(uint64_t index, const uint8_t *xml, size_t length, int width, int height) {
+    // Cap each surface at 8 MiB. Draw small layers and oversized inputs inline.
+    if (width <= 0 || width > frame_width || height <= 0 || height > frame_height ||
+        width * height < 512 * 512 || width * height > 2048 * 1024 ||
+        length > 1024 * 1024 || init_svg()) return;
+    SvgJob *job = &jobs[index % svg_slots];
+    if (!job->started) {
+        if (pthread_cond_init(&job->changed, NULL)) return;
+        if (pthread_create(&job->thread, NULL, draw_svg_jobs, job)) {
+            pthread_cond_destroy(&job->changed);
+            return;
+        }
+        job->started = 1;
+    }
+
+    // The previous frame in this slot has already been composited.
+    size_t bytes = (size_t)width * height * 4;
+    if (bytes > job->capacity) {
+        uint8_t *pixels = realloc(job->pixels, bytes);
+        if (!pixels) return;
+        job->pixels = pixels;
+        job->capacity = bytes;
+    }
+    job->xml = malloc(length);
+    if (!job->xml) return;
+    memcpy(job->xml, xml, length);
+    job->length = length;
+    job->width = width;
+    job->height = height;
+    pthread_mutex_lock(&svg_lock);
+    job->pending = 1;
+    pthread_cond_signal(&job->changed);
+    pthread_mutex_unlock(&svg_lock);
+}
+
+int sf_svg(uint64_t index, const uint8_t *xml, size_t length, int x, int y, int width, int height) {
+    if (x < 0 || y < 0 || width <= 0 || height <= 0 || (x|y|width|height) & 1 ||
+        x + width > frame_width || y + height > frame_height) return -1;
+    if (init_svg()) {
+        fprintf(stderr, "Install librsvg 2.46+ for native vectors or retry without --native.\n");
+        return -1;
+    }
+    SvgJob *job = &jobs[index % svg_slots];
+    if (job->xml) {
+        pthread_mutex_lock(&svg_lock);
+        while (job->pending) pthread_cond_wait(&job->changed, &svg_lock);
+        pthread_mutex_unlock(&svg_lock);
+        free(job->xml);
+        job->xml = NULL;
+        if (job->status) return -1;
+        blend_svg(job->pixels, x, y, width, height);
+        return 0;
+    }
+    uint8_t *data = calloc((size_t)width * height, 4);
+    if (!data) return -1;
+    int status = raster_svg(xml, length, width, height, data);
+    if (!status) blend_svg(data, x, y, width, height);
+    free(data);
+    return status;
 }
 
 void sf_opacity(int alpha) {

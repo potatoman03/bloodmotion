@@ -74,7 +74,22 @@ priv fn render_plan(input: str, output: str) -> u8 needs { Canvas, std.sys.Fs, s
 }
 
 priv fn draw_frames(plan: Plan) -> bool needs { Canvas } {
-    for frame in plan.frames {
+    let depth = Canvas.svg_depth()
+    let next: u64 = 0
+    for index in 0..plan.frames.len() {
+        // Only the first SVG of each frame can use its slot. The current
+        // frame must consume it before we schedule another in the same slot.
+        // Painting and media reads still follow the original layer order.
+        while depth > 0 && plan.frames.len() > 1 && next < plan.frames.len() && next < index + depth {
+            for layer in plan.frames[next] {
+                if !layer.svg.is_empty() {
+                    Canvas.prepare_svg(next, layer.svg, layer.width, layer.height)
+                    break
+                }
+            }
+            next += 1
+        }
+        let frame = plan.frames[index]
         Canvas.opacity(255)
         if !covers_frame(frame, plan.width, plan.height) {
             Canvas.rect(0, 0, plan.width, plan.height, 0)
@@ -82,7 +97,7 @@ priv fn draw_frames(plan: Plan) -> bool needs { Canvas } {
         for op in frame {
             Canvas.opacity(op.alpha.to_i32())
             if !op.svg.is_empty() {
-                if Canvas.svg(op.svg, op.x, op.y, op.width, op.height) != 0 { return false }
+                if Canvas.svg(index, op.svg, op.x, op.y, op.width, op.height) != 0 { return false }
             } else if op.source != 0 {
                 if Canvas.blit(op.source, op.reuse, op.x, op.y, op.width, op.height, op.radius, op.rotation, op.scale) != 0 { return false }
             } else if op.axis != 0 || op.radius > 0 {
