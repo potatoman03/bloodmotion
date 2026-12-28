@@ -1,7 +1,10 @@
 // Single-render backend. Render directly into the encoder's planar I420 buffer.
 #include <stdint.h>
+#include <math.h>
+#include <dlfcn.h>
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -57,13 +60,165 @@ static int encode(x264_picture_t *frame) {
 }
 
 int sf_submit(void) {
+    // A native still uses a single raw I420 picture, bypassing H.264.
+    if (!encoder) {
+        for (int p = 0; p < 3; ++p) {
+            int step = p == 0 ? 1 : 2;
+            size_t bytes = frame_width / step;
+            for (int row = 0; row < frame_height / step; ++row) {
+                const uint8_t *line = picture.img.plane[p] + row * picture.img.i_stride[p];
+                if (fwrite(line, 1, bytes, output) != bytes) return -1;
+            }
+        }
+        return 0;
+    }
     int status = encode(&picture);
     picture.i_pts++;
     return status;
 }
 
+static int opacity = 255;
+
+// The media bridge supplies one pipe per local visual track. Keep just the
+// current YUVA420P frame for each track (one frame total for a still image).
+enum { MAX_SOURCES = 8 };
+static struct {
+    uint8_t *pixels;
+    int width, height;
+} sources[MAX_SOURCES];
+static int source_count;
+
+void sf_sources(int count) {
+    if (count >= 0 && count <= MAX_SOURCES) source_count = count;
+}
+
+static int read_pixels(int fd, uint8_t *dest, size_t size) {
+    while (size) {
+        ssize_t n = read(fd, dest, size);
+        if (n < 0 && errno == EINTR) continue;
+        // Descriptors inherited from Node can be non-blocking sockets.
+        if (n < 0 && errno == EAGAIN) {
+            struct pollfd input = {.fd = fd, .events = POLLIN};
+            if (poll(&input, 1, -1) < 0 && errno != EINTR) return -1;
+            continue;
+        }
+        if (n <= 0) {
+            fprintf(stderr, "Incomplete native media frame. Check source duration and trim.\n");
+            return -1;
+        }
+        dest += n;
+        size -= n;
+    }
+    return 0;
+}
+
+// Sample the transformed layer directly into the encoder planes. Clamp the
+// four taps at image edges, including half-resolution chroma planes.
+static int sample_plane(const uint8_t *src, int width, int height, double x, double y) {
+    x = fmin(width - 1, fmax(0, x));
+    y = fmin(height - 1, fmax(0, y));
+    int i = (int)x, j = (int)y;
+    int right = i + 1 < width ? 1 : 0;
+    int down = j + 1 < height ? width : 0;
+    const uint8_t *pixel = src + j * width + i;
+    double tx = x - i, ty = y - j;
+    double top = pixel[0] + tx * (pixel[right] - pixel[0]);
+    double bottom = pixel[down] + tx * (pixel[down + right] - pixel[down]);
+    return (int)(top + ty * (bottom - top) + 0.5);
+}
+
+static void transformed_media(const uint8_t *pixels, int x, int y, int width, int height,
+                              int radius, double angle, double scale) {
+    if (scale == 0 || !opacity) return;
+    const uint8_t *alpha = pixels + width * height * 3 / 2;
+    double c = cos(angle), s = sin(angle);
+    double cx = x + width / 2.0, cy = y + height / 2.0;
+    double rx = (fabs(c) * width + fabs(s) * height) * fabs(scale) / 2;
+    double ry = (fabs(s) * width + fabs(c) * height) * fabs(scale) / 2;
+    for (int p = 0; p < 3; ++p) {
+        int step = p == 0 ? 1 : 2;
+        int left = fmax(0, floor((cx - rx) / step));
+        int top = fmax(0, floor((cy - ry) / step));
+        int right = fmin(frame_width / step, ceil((cx + rx) / step));
+        int bottom = fmin(frame_height / step, ceil((cy + ry) / step));
+        for (int row = top; row < bottom; ++row) {
+            uint8_t *line = picture.img.plane[p] + row * picture.img.i_stride[p];
+            double dy = ((row + 0.5) * step - cy) / scale;
+            for (int col = left; col < right; ++col) {
+                double dx = ((col + 0.5) * step - cx) / scale;
+                double u = dx * c + dy * s, v = dy * c - dx * s;
+                if (fabs(u) >= width / 2 || fabs(v) >= height / 2) continue;
+                if (radius) {
+                    double du = fmax(0, fabs(u) - width / 2 + radius);
+                    double dv = fmax(0, fabs(v) - height / 2 + radius);
+                    if (du * du + dv * dv > radius * radius) continue;
+                }
+                u += width / 2;
+                v += height / 2;
+                if (u >= width || v >= height) continue;
+                int a = (alpha[(int)v * width + (int)u] * opacity + 127) / 255;
+                int value = sample_plane(pixels, width / step, height / step,
+                                         u / step - 0.5, v / step - 0.5);
+                line[col] = (line[col] * (255 - a) + value * a + 127) / 255;
+            }
+        }
+        pixels += width * height / (step * step);
+    }
+}
+
+int sf_blit(int source, int reuse, int x, int y, int width, int height,
+            int radius, int rotation, int scale) {
+    if (source < 1 || source > source_count || width <= 0 || height <= 0 ||
+        width > 4096 || height > 4096 || width % 2 || height % 2) return -1;
+    int index = source - 1;
+    size_t area = (size_t)width * height;
+    size_t bytes = area * 5 / 2;
+    if (!sources[index].pixels) {
+        if (reuse) return -1;
+        sources[index].pixels = malloc(bytes);
+        if (!sources[index].pixels) return -1;
+        sources[index].width = width;
+        sources[index].height = height;
+    }
+    if (sources[index].width != width || sources[index].height != height) return -1;
+    uint8_t *pixels = sources[index].pixels;
+    if (!reuse && read_pixels(3 + index, pixels, bytes)) return -1;
+
+    if (rotation || scale != 10000 || radius) {
+        transformed_media(pixels, x, y, width, height, radius,
+                          rotation * (M_PI / 180000.0), scale / 10000.0);
+        return 0;
+    }
+    const uint8_t *alpha = pixels + area * 3 / 2;
+    for (int p = 0; p < 3; ++p) {
+        int step = p == 0 ? 1 : 2;
+        int stride = width / step;
+        int dx = x / step, dy = y / step;
+        int start = dx < 0 ? -dx : 0;
+        int end = frame_width / step - dx;
+        if (end > stride) end = stride;
+        for (int row = dy < 0 ? -dy : 0; row < height / step && dy + row < frame_height / step; ++row) {
+            uint8_t *line = picture.img.plane[p] + (dy + row) * picture.img.i_stride[p];
+            const uint8_t *mask = alpha + row * step * width;
+            const uint8_t *src = pixels + row * stride;
+            for (int col = start; col < end; ++col) {
+                int a = mask[col * step];
+                if (p) {
+                    int i = col * step;
+                    a = (a + mask[i+1] + mask[i+width] + mask[i+width+1] + 2) / 4;
+                }
+                a = (a * opacity + 127) / 255;
+                line[dx + col] = (line[dx + col] * (255-a) + src[col] * a + 127) / 255;
+            }
+        }
+        pixels += area / (step * step);
+    }
+    return 0;
+}
+
 int sf_finish(int success) {
-    while (success && x264_encoder_delayed_frames(encoder))
+    for (int i = 0; i < source_count; ++i) free(sources[i].pixels);
+    while (success && encoder && x264_encoder_delayed_frames(encoder))
         if (encode(NULL)) success = 0;
     if (encoder) x264_encoder_close(encoder);
     if (picture.img.plane[0]) x264_picture_clean(&picture);
@@ -94,6 +249,10 @@ int sf_start(const char *path, size_t length, int width, int height, int fps) {
         return sf_finish(0);
     }
     if (!stbtt_InitFont(&font, vendor_Geist_ttf, 0)) return sf_finish(0);
+    if (length >= 4 && !memcmp(path + length - 4, ".yuv", 4)) {
+        if (x264_picture_alloc(&picture, X264_CSP_I420, width, height)) return sf_finish(0);
+        return 0;
+    }
     x264_param_t config;
     if (x264_param_default_preset(&config, "veryfast", NULL)) return sf_finish(0);
     config.i_log_level = X264_LOG_ERROR;
@@ -140,7 +299,96 @@ static void yuv(uint32_t color, int planes[3]) {
     planes[2] = 128 + ((112*r - 94*g - 18*b + 128) >> 8);
 }
 
-static int opacity = 255;
+// Optional system SVG renderer. Render only the affected region into a
+// premultiplied ARGB32 surface. The direct timeline path never loads it.
+typedef struct { double x, y, width, height; } Viewport;
+static struct {
+    void *(*load)(const uint8_t *, size_t, void **);
+    int (*render)(void *, void *, const Viewport *, void **);
+    void (*unref)(void *);
+    void *(*surface)(uint8_t *, int, int, int, int);
+    void *(*create)(void *);
+    int (*status)(void *);
+    void (*destroy)(void *);
+    void (*flush)(void *);
+    void (*release)(void *);
+} svg;
+
+static int init_svg(void) {
+    if (svg.render) return 0;
+    void *lib = dlopen("librsvg-2.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return -1;
+    svg.load = dlsym(lib, "rsvg_handle_new_from_data");
+    svg.unref = dlsym(lib, "g_object_unref");
+    svg.surface = dlsym(lib, "cairo_image_surface_create_for_data");
+    svg.create = dlsym(lib, "cairo_create");
+    svg.status = dlsym(lib, "cairo_status");
+    svg.destroy = dlsym(lib, "cairo_destroy");
+    svg.flush = dlsym(lib, "cairo_surface_flush");
+    svg.release = dlsym(lib, "cairo_surface_destroy");
+    if (!svg.load || !svg.unref || !svg.surface || !svg.create || !svg.status ||
+        !svg.destroy || !svg.flush || !svg.release) return -1;
+    svg.render = dlsym(lib, "rsvg_handle_render_document");
+    return svg.render ? 0 : -1;
+}
+
+// Convert premultiplied channels directly. Average chroma and coverage
+// across the four pixels sharing each I420 chroma sample.
+static void blend_svg(const uint8_t *data, int x, int y, int width, int height) {
+    for (int row = 0; row < height; row += 2) {
+        for (int col = 0; col < width; col += 2) {
+            int red = 0, green = 0, blue = 0, alpha = 0;
+            for (int j = 0; j < 2; ++j) {
+                const uint8_t *pixel = data + ((row+j) * width + col) * 4;
+                uint8_t *line = picture.img.plane[0] + (y+row+j) * picture.img.i_stride[0];
+                for (int i = 0; i < 2; ++i, pixel += 4) {
+                    if (!pixel[3]) continue;
+                    int r = pixel[2], g = pixel[1], b = pixel[0], a = pixel[3];
+                    red += r;
+                    green += g;
+                    blue += b;
+                    alpha += a;
+                    int luma = (66*r + 129*g + 25*b + 128) >> 8;
+                    uint8_t *dest = line + x + col + i;
+                    *dest = luma + ((255-a) * *dest + a * 16 + 127) / 255;
+                }
+            }
+            if (!alpha) continue;
+            int uv[2] = { -38*red - 74*green + 112*blue, 112*red - 94*green - 18*blue };
+            for (int p = 1; p <= 2; ++p) {
+                uint8_t *dest = picture.img.plane[p] + (y+row)/2 * picture.img.i_stride[p] + (x+col)/2;
+                *dest = ((uv[p-1] + 512) >> 10) + ((1020-alpha) * *dest + alpha * 128 + 510) / 1020;
+            }
+        }
+    }
+}
+
+int sf_svg(const uint8_t *xml, size_t length, int x, int y, int width, int height) {
+    if (x < 0 || y < 0 || width <= 0 || height <= 0 || (x|y|width|height) & 1 ||
+        x + width > frame_width || y + height > frame_height) return -1;
+    if (init_svg()) {
+        fprintf(stderr, "Install librsvg 2.46+ for native vectors or retry without --native.\n");
+        return -1;
+    }
+    void *handle = svg.load(xml, length, NULL);
+    if (!handle) return -1;
+    uint8_t *data = calloc((size_t)width * height, 4);
+    if (!data) {
+        svg.unref(handle);
+        return -1;
+    }
+    void *surface = svg.surface(data, 0, width, height, width * 4);
+    void *context = svg.create(surface);
+    Viewport viewport = {0, 0, width, height};
+    int ok = svg.render(handle, context, &viewport, NULL) && !svg.status(context);
+    svg.destroy(context);
+    svg.flush(surface);
+    if (ok) blend_svg(data, x, y, width, height);
+    svg.release(surface);
+    svg.unref(handle);
+    free(data);
+    return ok ? 0 : -1;
+}
 
 void sf_opacity(int alpha) {
     opacity = alpha;
@@ -164,6 +412,72 @@ void sf_rect(int x, int y, int width, int height, uint32_t color) {
             } else {
                 for (int i = x >> shift; i < (right >> shift); ++i) {
                     line[i] = (line[i] * (255-opacity) + planes[p] * opacity + 127) / 255;
+                }
+            }
+        }
+    }
+}
+
+// Two-stop gradients are affine in YUV as well as RGB. Build a horizontal
+// ramp once per plane, or blend one constant per row for vertical ramps.
+static uint8_t ramp(int first, int last, int pos, int length) {
+    int weight = 2 * pos + 1;
+    return (first * (2 * length - weight) + last * weight + length) / (2 * length);
+}
+
+void sf_panel(int x, int y, int width, int height, uint32_t color, uint32_t end_color,
+              int axis, int radius, int rotation) {
+    int left = x < 0 ? 0 : x, top = y < 0 ? 0 : y;
+    int right = x + width, bottom = y + height;
+    if (right > frame_width) right = frame_width;
+    if (bottom > frame_height) bottom = frame_height;
+    if (left >= right || top >= bottom) return;
+
+    int first[3], last[3];
+    yuv(color, first);
+    yuv(end_color, last);
+    // Project pixel centers onto the CSS gradient line. The projection
+    // varies linearly across each scanline, including for cropped boxes.
+    double theta = rotation * (M_PI / 180000.0);
+    double dx = sin(theta), dy_axis = -cos(theta);
+    double length = width * fabs(dx) + height * fabs(dy_axis);
+    uint8_t gradient[4096];
+    for (int p = 0; p < 3; ++p) {
+        int step = p == 0 ? 1 : 2;
+        if (axis == 1) {
+            for (int i = left / step; i < right / step; ++i)
+                gradient[i] = ramp(first[p], last[p], i * step - x, width);
+        }
+        for (int row = top / step; row < bottom / step; ++row) {
+            int dy = row * step - y;
+            int inset = 0;
+            if (radius) {
+                double d = fabs(dy + 0.5 - height / 2.0) - (height / 2.0 - radius);
+                if (d > 0) inset = radius - (int)(sqrt(fmax(0, (double)radius * radius - d*d)) + 0.5);
+            }
+            int start = (left > x + inset ? left : x + inset) / step;
+            int stop = (right < x + width - inset ? right : x + width - inset) / step;
+            if (start >= stop) continue;
+            uint8_t *line = picture.img.plane[p] + row * picture.img.i_stride[p];
+            if (axis == 3) {
+                double slope = (last[p] - first[p]) / length;
+                double origin = (first[p] + last[p]) / 2.0 + 0.5 + slope *
+                    ((step * 0.5 - x - width / 2.0) * dx + (dy + step * 0.5 - height / 2.0) * dy_axis);
+                double delta = slope * dx * step;
+                for (int i = start; i < stop; ++i) {
+                    int sample = (int)(origin + delta * i);
+                    line[i] = opacity == 255 ? sample : (line[i] * (255-opacity) + sample * opacity + 127) / 255;
+                }
+                continue;
+            }
+            int value = axis == 2 ? ramp(first[p], last[p], dy, height) : first[p];
+            if (opacity == 255) {
+                if (axis == 1) memcpy(line + start, gradient + start, stop - start);
+                else memset(line + start, value, stop - start);
+            } else {
+                for (int i = start; i < stop; ++i) {
+                    int sample = axis == 1 ? gradient[i] : value;
+                    line[i] = (line[i] * (255-opacity) + sample * opacity + 127) / 255;
                 }
             }
         }

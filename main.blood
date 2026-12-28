@@ -8,6 +8,10 @@ priv extern service Canvas {
     fn start(path: [u8], width: i32, height: i32, fps: i32) -> i32 = "sf_start"
     fn opacity(alpha: i32) = "sf_opacity"
     fn rect(x: i32, y: i32, width: i32, height: i32, color: u32) = "sf_rect"
+    fn svg(xml: [u8], x: i32, y: i32, width: i32, height: i32) -> i32 = "sf_svg"
+    fn sources(count: i32) = "sf_sources"
+    fn blit(source: i32, reuse: i32, x: i32, y: i32, width: i32, height: i32, radius: i32, rotation: i32, scale: i32) -> i32 = "sf_blit"
+    fn panel(x: i32, y: i32, width: i32, height: i32, color: u32, end_color: u32, axis: i32, radius: i32, rotation: i32) = "sf_panel"
     fn text(label: [u8], x: i32, baseline: i32, size: i32, color: u32, align: i32, max_width: i32) = "sf_text"
     fn submit() -> i32 = "sf_submit"
     fn finish(success: i32) -> i32 = "sf_finish"
@@ -161,13 +165,16 @@ priv fn draw(film: Film, index: u64, frame: i32, elapsed: u64, total: u64) needs
     }
 }
 
-priv fn render(film: Film, path: str) -> bool needs { Canvas } {
-    let total: u64 = 0
-    for scene in film.scenes { total += scene.frames }
+priv fn render(film: Film, path: str, total: u64, first: u64, last: u64) -> bool needs { Canvas } {
     if Canvas.start(path, 1280, 720, 30) != 0 { return false }
     let elapsed: u64 = 0
     for i in 0..film.scenes.len() {
         for frame in 0..film.scenes[i].frames {
+            if elapsed < first {
+                elapsed += 1
+                continue
+            }
+            if elapsed > last { return Canvas.finish(1) == 0 }
             draw(film, i, frame.to_i32(), elapsed, total)
             if Canvas.submit() != 0 {
                 let _ = Canvas.finish(0)
@@ -182,17 +189,18 @@ priv fn render(film: Film, path: str) -> bool needs { Canvas } {
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "--help" {
-        std.sys.Stdio.eprintln("bloodmotion TIMELINE.json OUTPUT.mp4")
+        std.sys.Stdio.eprintln("bloodmotion TIMELINE.json OUTPUT.mp4 [--frames=START-END]")
         std.sys.Stdio.eprintln("bloodmotion check TIMELINE.json")
-        std.sys.Stdio.eprintln("bloodmotion compositions ENTRY [--props=JSON_OR_PATH] [--native]")
-        std.sys.Stdio.eprintln("bloodmotion render ENTRY ID OUTPUT.mp4 [--props=JSON_OR_PATH] [--native]")
-        std.sys.Stdio.eprintln("bloodmotion clip ENTRY ID NEW_DIRECTORY [--props=JSON_OR_PATH] [--native]")
+        std.sys.Stdio.eprintln("bloodmotion compositions ENTRY [--props=JSON_OR_PATH] [--native|--fast]")
+        std.sys.Stdio.eprintln("bloodmotion render ENTRY ID OUTPUT.mp4 [--props=JSON_OR_PATH] [--native|--fast] [--frames=START-END]")
+        std.sys.Stdio.eprintln("bloodmotion still ENTRY ID OUTPUT.png [--props=JSON_OR_PATH] [--native|--fast] [--frame=N]")
+        std.sys.Stdio.eprintln("bloodmotion clip ENTRY ID NEW_DIRECTORY [--props=JSON_OR_PATH] [--native|--fast]")
         std.sys.Stdio.eprintln("bloodmotion export TIMELINE.json NEW_DIRECTORY")
         return 0
     }
-    if args.len() >= 2 && (args[0] == "compositions" || args[0] == "render" || args[0] == "export" || args[0] == "clip") {
+    if args.len() >= 2 && (args[0] == "compositions" || args[0] == "render" || args[0] == "still" || args[0] == "export" || args[0] == "clip") {
         let native_render: i32 = 0
-        if args[0] == "render" && args.len() >= 5 {
+        if (args[0] == "render" || args[0] == "still") && args.len() >= 5 {
             for i in 4..args.len() {
                 if args[i] == "--native" { native_render = 1 }
             }
@@ -206,11 +214,22 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         if count == 0 { return 0 }
         provide { Canvas } { return render_stream(count.to_u64(), std.path.normalize(args[3])) }
     }
+    if args.len() == 4 && args[0] == "--media-stream" {
+        let count = (try std.num.parse_u64(args[1])).ok() ?? 0
+        let sources = (try std.num.parse_u64(args[2])).ok() ?? 9
+        if count == 0 || count > 18000 || sources > 8 { return 2 }
+        if !args[3].ends_with(".mp4") && !(count == 1 && args[3].ends_with(".yuv")) { return 2 }
+        provide { Canvas } {
+            Canvas.sources(sources.to_i32())
+            return render_stream(count, args[3])
+        }
+    }
     if args.len() == 3 && args[0] == "--frame-plan" && args[2].ends_with(".mp4") {
         provide { Canvas } { return render_plan(args[1], args[2]) }
     }
     let checking = args.len() == 2 && args[0] == "check"
-    if !checking && (args.len() != 2 || !args[1].ends_with(".mp4") || args[0] == args[1]) {
+    let ranged = args.len() == 3 && args[2].starts_with("--frames=")
+    if !checking && ((!ranged && args.len() != 2) || !args[1].ends_with(".mp4") || args[0] == args[1]) {
         std.sys.Stdio.eprintln("Usage: bloodmotion timeline.json output.mp4 (see --help)")
         return 2
     }
@@ -229,7 +248,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return 2
     }
     if checking { return 0 }
-    if !(provide { Canvas } { render(film, args[1]) }) {
+    let total: u64 = 0
+    for scene in film.scenes { total += scene.frames }
+    let first: u64 = 0
+    let last = total - 1
+    if ranged {
+        let option = args[2].split("=")
+        if option.len() != 2 { return 2 }
+        let bounds = option[1].split("-")
+        if bounds.len() != 2 { return 2 }
+        first = (try std.num.parse_u64(bounds[0])).ok() ?? total
+        last = (try std.num.parse_u64(bounds[1])).ok() ?? total
+        if last >= total || first > last {
+            std.sys.Stdio.eprintln("Expected --frames=START-END within the timeline.")
+            return 2
+        }
+    }
+    if !(provide { Canvas } { render(film, args[1], total, first, last) }) {
         std.sys.Stdio.eprintln("Could not encode or save MP4.")
         return 1
     }

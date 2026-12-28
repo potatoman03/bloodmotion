@@ -1,11 +1,12 @@
 // Conservative subset of inline CSS. Reject unimplemented properties before encoding.
 const supported = new Set([
-  'position', 'left', 'top', 'height', 'width', 'background', 'backgroundColor',
+  'position', 'left', 'top', 'right', 'bottom', 'inset', 'borderRadius', 'height', 'width', 'background', 'backgroundColor',
+  'marginLeft', 'marginTop', 'rotate', 'scale',
   'display', 'alignItems', 'justifyContent', 'flexDirection', 'textAlign', 'fontSize',
-  'color', 'fontFamily', 'fontWeight', 'transform', 'opacity',
+  'color', 'fontFamily', 'fontWeight', 'transform', 'translate', 'opacity',
 ]);
 
-function pixels(value, base) {
+export function pixels(value, base) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   const match = /^(-?\d+(?:\.\d+)?)(px|%)?$/.exec(value);
   if (!match) throw new Error('Expected a pixel or percentage length. Received ' + value);
@@ -24,11 +25,71 @@ function color(value) {
   return parseInt(value.slice(1), 16);
 }
 
+function paint(value) {
+  if (value == null || value === 'transparent') return null;
+  const gradient = /^linear-gradient\(\s*(?:(to (?:right|left|top|bottom)|-?\d+(?:\.\d+)?deg)\s*,\s*)?([#\w]+)\s*,\s*([#\w]+)\s*\)$/.exec(value);
+  if (gradient) {
+    const [, direction = 'to bottom', from, to] = gradient;
+    if (direction.endsWith('deg') && !['0deg', '90deg', '180deg', '270deg'].includes(direction)) {
+      return {color: color(from), end_color: color(to), axis: 3, rotation: Math.round((degrees(direction) % 360) * 1000)};
+    }
+    const horizontal = ['to left', 'to right', '90deg', '270deg'].includes(direction);
+    const reverse = ['to left', 'to top', '0deg', '270deg'].includes(direction);
+    return {color: color(reverse ? to : from), end_color: color(reverse ? from : to),
+      axis: horizontal ? 1 : 2};
+  }
+  return {color: color(value)};
+}
+
+function bounds(start, end, length, parent) {
+  const leading = pixels(start ?? 0, parent);
+  const trailing = pixels(end ?? 0, parent);
+  const stretch = start != null && end != null;
+  const size = length == null ? (stretch ? parent - leading - trailing : parent) : pixels(length, parent);
+  if (length != null && size < 0) throw new Error('Negative dimensions');
+  const origin = start == null && end != null ? parent - trailing - size : leading;
+  return [origin, Math.max(0, Math.round(size))];
+}
+
+function degrees(value) {
+  const angle = /^(-?\d+(?:\.\d+)?)deg$/.exec(value);
+  if (!angle) throw new Error('Use degrees for rotation');
+  return Number(angle[1]);
+}
+
+function transforms(style, width, height) {
+  const parts = style.translate && style.translate !== 'none' ? String(style.translate).trim().split(/\s+/) : [];
+  if (parts.length > 2) throw new Error('Unsupported 3D translation');
+  let x = pixels(parts[0] ?? 0, width);
+  let y = pixels(parts[1] ?? 0, height);
+  let rotation = style.rotate == null ? 0 : degrees(style.rotate);
+  let scale = Number(style.scale ?? 1);
+  let transform = style.transform?.trim() ?? '';
+  if (transform === 'none') transform = '';
+  while (transform) {
+    const match = /^(translate[XY]?|scale|rotate)\(\s*([^,\s)]+)\s*(?:,\s*([^,\s)]+)\s*)?\)\s*/.exec(transform);
+    if (!match || (match[1] !== 'translate' && match[3])) throw new Error('Unsupported transform ' + transform);
+    const [, name, first, second] = match;
+    if (name === 'scale') scale *= Number(first);
+    else if (name === 'rotate') rotation += degrees(first);
+    else {
+      const dx = name === 'translateY' ? 0 : pixels(first, width);
+      const dy = pixels(name === 'translateY' ? first : second ?? 0, height);
+      const radians = rotation * Math.PI / 180;
+      x += scale * (dx * Math.cos(radians) - dy * Math.sin(radians));
+      y += scale * (dy * Math.cos(radians) + dx * Math.sin(radians));
+    }
+    transform = transform.slice(match[0].length);
+  }
+  if (!Number.isFinite(scale)) throw new Error('Expected a uniform scale');
+  return [x, y, rotation, scale];
+}
+
 export function layout(parent, style, fill) {
   for (const [key, value] of Object.entries(style)) {
     if (value != null && !supported.has(key)) throw new Error('Unsupported style ' + key);
   }
-  if (style.display === 'none' || style.opacity === 0) return null;
+  if (style.display === 'none') return null;
   const opacity = Number(style.opacity ?? 1);
   if (!Number.isFinite(opacity)) throw new Error('Invalid opacity');
   if (style.position && style.position !== 'absolute') throw new Error('Expected absolute positioning');
@@ -37,29 +98,31 @@ export function layout(parent, style, fill) {
   if (style.fontWeight && ![600, 650, 700, 'bold'].includes(style.fontWeight)) {
     throw new Error('Native text uses Geist semibold');
   }
-  let x = parent.x + pixels(style.left ?? 0, parent.width);
-  let y = parent.y + pixels(style.top ?? 0, parent.height);
-  if (style.transform && style.transform !== 'none') {
-    const match = /^translate([XY])\((-?[\d.]+)px\)$/.exec(style.transform);
-    if (!match) throw new Error('Only translateX(px) and translateY(px) are supported');
-    const delta = pixels(match[2], 0);
-    if (match[1] === 'X') x += delta;
-    else y += delta;
+  const [left, width] = bounds(style.left ?? style.inset, style.right ?? style.inset, style.width, parent.width);
+  const [top, height] = bounds(style.top ?? style.inset, style.bottom ?? style.inset, style.height, parent.height);
+  const [dx, dy, angle, zoom] = transforms(style, width, height);
+  const x = parent.x + left + dx + pixels(style.marginLeft ?? 0, parent.width);
+  const y = parent.y + top + dy + pixels(style.marginTop ?? 0, parent.width);
+  if (width !== height && String(style.borderRadius).includes('%')) {
+    throw new Error('Percentage corner radii require square boxes');
   }
-  const width = Math.round(pixels(style.width ?? parent.width, parent.width));
-  const height = Math.round(pixels(style.height ?? parent.height, parent.height));
-  if (width < 0 || height < 0) throw new Error('Negative dimensions');
+  const radius = Math.min(Math.floor(Math.min(width, height) / 2),
+    Math.round(pixels(style.borderRadius ?? 0, width)));
+  if (radius < 0) throw new Error('Negative border radius');
   const column = (style.flexDirection ?? (fill ? 'column' : 'row')) === 'column';
   const horizontal = column ? style.alignItems : style.justifyContent;
   const vertical = column ? style.justifyContent : style.alignItems;
   if (vertical && !['center', 'flex-start'].includes(vertical)) throw new Error('Unsupported vertical alignment');
   const align = style.textAlign ?? horizontal ?? 'left';
   if (!['left', 'center', 'right', 'flex-start', 'flex-end'].includes(align)) throw new Error('Unsupported text alignment');
-  const background = style.backgroundColor ?? style.background;
+  const background = paint(style.background ?? style.backgroundColor);
+  if (background && radius) background.radius = radius;
   return {
+    screenWidth: parent.screenWidth, screenHeight: parent.screenHeight, angle, zoom, radius,
+    transformed: parent.transformed || angle !== 0 || zoom !== 1,
     x: Math.round(x), y: Math.round(y), width, height,
     alpha: Math.round(parent.alpha * Math.min(1, Math.max(0, opacity))),
-    background: background && background !== 'transparent' ? color(background) : null,
+    background,
     color: style.color == null ? parent.color : color(style.color),
     size: Math.round(pixels(style.fontSize ?? parent.size, parent.size)),
     align: align === 'center' ? 2 : ['right', 'flex-end'].includes(align) ? 1 : 0,
@@ -69,7 +132,7 @@ export function layout(parent, style, fill) {
 
 export function drawBox(commands, box, text) {
   const {x, y, width, height, background, alpha, color, size, align, centered} = box;
-  if (background !== null) commands.push({x, y, width, height, alpha, color: background});
+  if (background !== null) commands.push({x, y, width, height, alpha, ...background});
   if (!text || !width || !height) return;
   if (!/^[ -~]{1,512}$/.test(text) || size < 1 || size > 160) {
     throw new Error('Expected printable ASCII text at 1-160 px');

@@ -9,6 +9,14 @@ priv struct Draw {
     width: i32
     height: i32
     color: u32
+    source: i32 = 0
+    reuse: i32 = 0
+    radius: i32 = 0
+    rotation: i32 = 0
+    scale: i32 = 10000
+    axis: i32 = 0
+    end_color: u32 = 0
+    svg: str = ""
     text: str = ""
     align: i32 = 0
     alpha: u8 = 255
@@ -32,6 +40,9 @@ priv fn valid_plan(plan: Plan) -> bool {
             if op.x < -65536 || op.x > 65536 || op.y < -65536 || op.y > 65536 { return false }
             if op.width < 0 || op.width > 65536 || op.height < 0 || op.height > 65536 { return false }
             if op.color > 0xffffff || op.align < 0 || op.align > 2 { return false }
+            if op.source < 0 || op.source > 8 || op.reuse < 0 || op.reuse > 1 { return false }
+            if op.axis < 0 || op.axis > 3 || op.end_color > 0xffffff { return false }
+            if op.radius < 0 || op.radius > op.width / 2 || op.radius > op.height / 2 { return false }
             if !op.text.is_empty() && (op.height < 1 || op.height > 160 || !valid_text(op.text, 512)) {
                 return false
             }
@@ -70,7 +81,13 @@ priv fn draw_frames(plan: Plan) -> bool needs { Canvas } {
         }
         for op in frame {
             Canvas.opacity(op.alpha.to_i32())
-            if op.text.is_empty() {
+            if !op.svg.is_empty() {
+                if Canvas.svg(op.svg, op.x, op.y, op.width, op.height) != 0 { return false }
+            } else if op.source != 0 {
+                if Canvas.blit(op.source, op.reuse, op.x, op.y, op.width, op.height, op.radius, op.rotation, op.scale) != 0 { return false }
+            } else if op.axis != 0 || op.radius > 0 {
+                Canvas.panel(op.x, op.y, op.width, op.height, op.color, op.end_color, op.axis, op.radius, op.rotation)
+            } else if op.text.is_empty() {
                 Canvas.rect(op.x, op.y, op.width, op.height, op.color)
             } else {
                 Canvas.text(op.text, op.x, op.y, op.height, op.color, op.align, op.width)
@@ -84,7 +101,7 @@ priv fn draw_frames(plan: Plan) -> bool needs { Canvas } {
 priv fn covers_frame(frame: Vec<Draw>, width: i32, height: i32) -> bool {
     if frame.is_empty() { return false }
     let bg = frame[0]
-    bg.text.is_empty() && bg.alpha == 255 && bg.x == 0 && bg.y == 0 && bg.width >= width && bg.height >= height
+    bg.text.is_empty() && bg.svg.is_empty() && bg.source == 0 && bg.radius == 0 && bg.alpha == 255 && bg.x == 0 && bg.y == 0 && bg.width >= width && bg.height >= height
 }
 
 priv fn read_batch(mut buffer: std.bytes.Bytes) -> Option<Plan> needs { std.sys.Stdio } {

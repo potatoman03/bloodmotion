@@ -1,0 +1,241 @@
+import {execFileSync, spawn} from 'node:child_process';
+import {closeSync, ftruncateSync, mkdtempSync, openSync, readSync, renameSync, rmSync, statSync} from 'node:fs';
+import {dirname, extname, join, resolve} from 'node:path';
+import {transformBox} from './vector.mjs';
+import {layout, drawBox, pixels} from './layout.mjs';
+
+const ffmpeg = ['-nostdin', '-v', 'error', '-xerror', '-filter_threads', '1'];
+
+export function mediaRuntime({React, Time, Box, Sequence, muted: silent, draw, resolveStyle, background}) {
+  const dimensions = new Map();
+  function naturalSize(src, style, parent) {
+    if (style.width != null && style.height != null) return;
+    if (!dimensions.has(src)) {
+      const info = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height', '-of', 'json', src]);
+      const stream = JSON.parse(info).streams[0];
+      if (!stream?.width || !stream.height) throw new Error('Unable to read media dimensions');
+      dimensions.set(src, stream);
+    }
+    const {width, height} = dimensions.get(src);
+    if (style.width == null) {
+      style.width = style.height == null ? width : pixels(style.height, parent.height) * width / height;
+    }
+    style.height ??= pixels(style.width, parent.width) * height / width;
+  }
+
+  const tracks = [];
+  const visuals = [];
+  let current = [];
+  let previous = [];
+  let frame;
+
+  function record(kind, props) {
+    const {src, style = {}, muted: mutedProp = false, volume = 1, trimBefore = 0, trimAfter = Infinity,
+      name, showInTimeline, alt, className, ...other} = props;
+    const muted = silent || mutedProp;
+    const time = React.useContext(Time);
+    const parent = React.useContext(Box);
+    if (Object.keys(other).length || typeof src !== 'string' || !src.startsWith('/') ||
+        !Number.isFinite(volume) || volume < 0 || !Number.isInteger(trimBefore) || trimBefore < 0 ||
+        (trimAfter !== Infinity && !Number.isInteger(trimAfter)) || trimAfter <= trimBefore) {
+      throw new Error('Expected local media, integer trims and constant volume');
+    }
+    const still = kind === 'image';
+    const offset = still ? 0 : time.frame + trimBefore;
+    if (!still && (time.frozen || time.rate !== 1 || !Number.isInteger(offset))) {
+      throw new Error('Use normal playback speed for native media');
+    }
+    if (offset >= trimAfter || (kind === 'audio' && muted)) return null;
+    let box;
+    let fit;
+    if (kind !== 'audio') {
+      const {objectFit = 'fill', ...styles} = resolveStyle(className, style);
+      naturalSize(src, styles, parent);
+      fit = objectFit;
+      // Video sound continues while the picture fades through zero opacity.
+      box = layout(parent, styles, false);
+      if (!box || !box.width || !box.height) {
+        if (kind === 'video' && !muted) throw new Error('Use opacity to hide a video with audio');
+        return null;
+      }
+      if (!['contain', 'cover', 'fill'].includes(fit) ||
+          box.width % 2 || box.height % 2 || box.width > 4096 || box.height > 4096) {
+        throw new Error('Use even media dimensions up to 4096 and contain, cover or fill');
+      }
+      transformBox(parent, box);
+      if (box.background && box.transformed) background(box);
+      else drawBox(draw(), box, '');
+    }
+    const sound = kind !== 'image' && !muted;
+    const key = JSON.stringify([src, kind, sound, volume, fit, box?.width, box?.height]);
+    // Continue a track only when both its source clock and output clock advance.
+    // Matching consumes one entry, so identical simultaneous layers stay distinct.
+    const index = previous.findIndex(t => t.key === key && (still || t.offset + t.length === offset));
+    let track;
+    if (index >= 0) {
+      track = previous.splice(index, 1)[0];
+    } else {
+      if (tracks.length >= 64 || (box && visuals.length >= 8)) {
+        throw new Error('Native limits: 8 visual media spans and 64 media spans in total');
+      }
+      if (!statSync(src).isFile()) throw new Error('Expected a local media file');
+      track = {key, kind, src, sound, volume, start: frame, offset, length: 0,
+        width: box?.width, height: box?.height, fit};
+      tracks.push(track);
+      if (box) track.source = visuals.push(track);
+    }
+    if (box) {
+      const {cx, cy, width, height, radius, alpha} = box;
+      draw().push({x: Math.round(cx - width / 2), y: Math.round(cy - height / 2),
+        width, height, radius, color: 0, source: track.source,
+        rotation: Math.round((box.rotation % 360) * 1000), scale: Math.round(box.scale * 10000),
+        reuse: still && track.length > 0 ? 1 : 0, alpha});
+    }
+    track.length++;
+    current.push(track);
+    return null;
+  }
+
+  function component(kind) {
+    const Layer = props => record(kind, props);
+    return ({from, durationInFrames, hidden, playbackRate = 1, ...props}) => {
+      if (playbackRate !== 1) throw new Error('Use normal playback speed for native media');
+      return React.createElement(Sequence, {from, durationInFrames, hidden, layout: 'none'},
+        React.createElement(Layer, props));
+    };
+  }
+  const Audio = component('audio');
+  const Video = component('video');
+  return {
+    begin(i) {
+      frame = i;
+      previous = current;
+      current = [];
+    },
+    api: {
+      staticFile: path => resolve('public', path.replace(/^\/+/, '')),
+      Audio, Html5Audio: Audio, Video, Html5Video: Video, OffthreadVideo: Video,
+      Img: component('image'),
+    },
+    tracks, visuals,
+  };
+}
+
+function decodeArgs(track, fps) {
+  const {width, height, fit, kind, src, offset, length} = track;
+  const filters = [];
+  // Keep preroll from the preceding keyframe. The image covering a cut
+  // can start *before* that timestamp when the two frame rates differ.
+  const seek = [];
+  if (kind === 'video') {
+    // Seek by whole seconds to avoid rounding in the source time base.
+    const seconds = Math.floor(offset / fps);
+    if (seconds) seek.push('-ss', String(seconds), '-noaccurate_seek');
+    filters.push('fps=' + fps + ':round=up', 'trim=start_pts=' + (offset % fps), 'setpts=PTS-STARTPTS');
+  }
+  filters.push('format=yuva420p');
+  const scale = 'scale=' + width + ':' + height;
+  if (fit === 'fill') filters.push(scale);
+  else if (fit === 'contain') {
+    filters.push(scale + ':force_original_aspect_ratio=decrease',
+      'pad=' + width + ':' + height + ':(ow-iw)/2:(oh-ih)/2:black@0');
+  } else {
+    filters.push(scale + ':force_original_aspect_ratio=increase', 'crop=' + width + ':' + height);
+  }
+  return [...ffmpeg, '-threads', '1', ...seek, '-i', src, '-an',
+    '-vf', filters.join(','), '-frames:v', String(kind === 'image' ? 1 : length),
+    '-threads', '1', '-pix_fmt', 'yuva420p', '-f', 'rawvideo', 'pipe:1'];
+}
+
+function hasSound(track) {
+  if (!track.sound || track.kind === 'audio') return track.sound;
+  const streams = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0',
+    '-show_entries', 'stream=index', '-of', 'csv=p=0', track.src]);
+  return streams.length > 0;
+}
+
+function mix(video, tracks, first, count, fps, output) {
+  const args = [...ffmpeg, '-i', video];
+  const samples = frames => Math.round(frames * 48000 / fps);
+  const filters = [];
+  const inputs = [];
+  for (const [i, track] of tracks.entries()) {
+    args.push('-ss', String(track.offset / fps), '-i', track.src);
+    const start = samples(track.start - first);
+    const length = samples(track.start - first + track.length) - start;
+    filters.push('[' + (i + 1) + ':a:0]aresample=48000,atrim=end_sample=' + length +
+      ',asetpts=PTS-STARTPTS,volume=' + track.volume + ',adelay=' + start + 'S:all=1[a' + i + ']');
+    inputs.push('[a' + i + ']');
+  }
+  filters.push(inputs.join('') + 'amix=inputs=' + tracks.length +
+    ':normalize=0,apad,atrim=end_sample=' + samples(count) + '[sound]');
+  execFileSync('ffmpeg', [...args, '-filter_complex', filters.join(';'), '-map', '0:v:0',
+    '-map', '[sound]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-ac', '2', output]);
+}
+
+// The encoder reads one frame at a time from each pipe. Backpressure keeps
+// decoded movies off disk and prevents a long video from filling the JS heap.
+async function encode(ctx, tracks, fps, count, video) {
+  const children = [];
+  const pending = [];
+  function start(program, args, stdio) {
+    const child = spawn(program, args, {stdio});
+    children.push(child);
+    pending.push(new Promise((done, fail) => {
+      child.once('error', fail);
+      child.once('close', code => code === 0 ? done() : fail(new Error(program + ' failed with ' + code)));
+    }));
+    return child;
+  }
+  const fd = openSync('/proc/self/fd/' + ctx.planFd, 'r');
+  try {
+    if (readSync(fd, Buffer.alloc(4)) !== 4) throw new Error('Missing media plan');
+    // Give each decoder's output directly to the native encoder before
+    // yielding to Node's event loop. Never copy decoded video through JS.
+    const inputs = tracks.map(track =>
+      start('ffmpeg', decodeArgs(track, fps), ['ignore', 'pipe', 'inherit']).stdout);
+    start(ctx.binary, ['--media-stream', String(count), String(inputs.length), video],
+      [fd, 'inherit', 'inherit', ...inputs]);
+    for (const input of inputs) input.destroy();
+    await Promise.all(pending);
+  } finally {
+    closeSync(fd);
+    for (const child of children) if (child.exitCode === null) child.kill();
+    await Promise.allSettled(pending);
+  }
+}
+
+export function saveStill(input, output, config) {
+  const staging = mkdtempSync(join(dirname(output), '.bloodmotion-'));
+  try {
+    const image = join(staging, 'still' + extname(output));
+    const format = config ? ['-f', 'rawvideo', '-pixel_format', 'yuv420p', '-video_size',
+      config.width + 'x' + config.height] : [];
+    execFileSync('ffmpeg', [...ffmpeg, ...format, '-i', input, '-frames:v', '1', '-q:v', '2', image]);
+    renameSync(image, output);
+  } finally {
+    rmSync(staging, {recursive: true, force: true});
+  }
+}
+
+export async function renderMedia(ctx, media, config, first, last) {
+  const {fps} = config;
+  const still = ctx.command === 'still';
+  const output = ctx.positional[1];
+  const staging = mkdtempSync(join(dirname(output), '.bloodmotion-'));
+  const video = join(staging, still ? 'frame.yuv' : 'video.mp4');
+  const mixed = join(staging, 'mixed.mp4');
+  const count = last - first + 1;
+  try {
+    const tracks = still ? [] : media.tracks.filter(hasSound);
+    await encode(ctx, media.visuals, fps, count, video);
+    if (tracks.length) mix(video, tracks, first, count, fps, mixed);
+    // An empty plan tells the parent the adapter has already encoded the video.
+    ftruncateSync(ctx.planFd);
+    if (still) saveStill(video, output, config);
+    else renameSync(tracks.length ? mixed : video, output);
+  } finally {
+    rmSync(staging, {recursive: true, force: true});
+  }
+}
