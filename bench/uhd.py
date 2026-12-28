@@ -1,4 +1,4 @@
-"""Time a five-minute native TSX render, then decode and count every frame."""
+"""Time a five-minute TSX render, then decode and count every frame."""
 import argparse
 import json
 import subprocess
@@ -30,15 +30,23 @@ def verify(output, fps):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=ROOT / "bloodmotion")
+    renderer = parser.add_mutually_exclusive_group()
+    renderer.add_argument("--binary", type=Path, default=ROOT / "bloodmotion")
+    renderer.add_argument("--remotion", action="store_true")
     parser.add_argument("--fps", type=int, choices=[30, 60], default=30)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     BUILD.mkdir(exist_ok=True)
-    output = (args.output or BUILD / f"uhd-{args.fps}.mp4").resolve()
+    name = "remotion" if args.remotion else "uhd"
+    output = (args.output or BUILD / f"{name}-{args.fps}.mp4").resolve()
     props = json.dumps({"fps": args.fps})
-    result = timed([args.binary.resolve(), "render", BENCH / "fixture/uhd.tsx",
-                    "Wave", output, "--native", "--props", props], interval=0.1)
+    command = ["render", BENCH / "fixture/uhd.tsx", "Wave", output, "--props=" + props]
+    if args.remotion:
+        command = [BENCH / "node_modules/.bin/remotion", *command, "--concurrency=4",
+                   "--codec=h264", "--crf=18", "--x264-preset=veryfast", "--overwrite"]
+    else:
+        command = [args.binary.resolve(), *command, "--native"]
+    result = timed(command, interval=0.1)
     result["fps"] = args.fps
     result["bytes"] = output.stat().st_size
     print(result, flush=True)

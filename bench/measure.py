@@ -29,9 +29,9 @@ def sample_tree(parent):
     return total
 
 
-def timed(command, interval=0.05):
+def timed(command, interval=0.05, cwd=BENCH):
     start = time.perf_counter()
-    process = subprocess.Popen(command, cwd=BENCH)
+    process = subprocess.Popen(command, cwd=cwd)
     parent = psutil.Process(process.pid)
     peak = 0
     while process.poll() is None:

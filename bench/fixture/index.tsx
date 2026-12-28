@@ -20,7 +20,7 @@ function Root() {
       calculateMetadata={({props}) => ({durationInFrames: props.seconds * 24})} />
     <Composition id="Square" component={Bars} width={720} height={720} fps={30} durationInFrames={60} />
     <Composition id="BrowserOnly" width={640} height={360} fps={30} durationInFrames={30}
-      component={() => <AbsoluteFill style={{background: 'linear-gradient(to right, #2233ee, #ff5522)'}} />} />
+      component={() => <AbsoluteFill style={{background: 'radial-gradient(circle, #2233ee, #ff5522)'}} />} />
   </Folder>;
 }
 registerRoot(Root);

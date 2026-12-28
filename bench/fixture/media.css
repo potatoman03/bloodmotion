@@ -1,0 +1,11 @@
+.backdrop {
+  background: linear-gradient(135deg, #2d2bff, #171322);
+}
+
+.caption {
+  position: absolute;
+  bottom: 40px;
+  left: 48px;
+  color: white;
+  font: bold 54px sans-serif;
+}

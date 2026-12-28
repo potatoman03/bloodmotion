@@ -1,4 +1,4 @@
-"""Integration checks for both Remotion paths. Run after npm ci --prefix bench."""
+"""Integration checks for Remotion and native rendering. Run after npm ci --prefix bench."""
 import json
 import subprocess
 import tempfile
@@ -32,6 +32,7 @@ def compare(first, second):
     score = float(result.stderr.rsplit('All:', 1)[1].split()[0])
     print('Full-video SSIM', score, flush=True)
     assert score > 0.97
+    return score
 
 
 def check_partial_render(project, output):
@@ -49,6 +50,40 @@ registerRoot(() => <Composition id="LateError" component={LateError}
     assert 'late frame error' in run('render', entry, 'LateError', output, '--native', fail=True)
     assert output.read_bytes() == before
     assert not list(output.parent.glob(output.name + '.tmp.*'))
+
+
+def check_ranges(folder, project, film):
+    direct = folder / 'direct.mp4'
+    native = folder / 'range.mp4'
+    run(film, direct, '--frames=103-140')
+    run('render', project / 'index.jsx', 'Bloodmotion', native, '--native', '--frames=103-140')
+    inspect(direct, 1280, 720, 30, 38)
+    assert native.read_bytes() == direct.read_bytes()
+    for frames in ['--frames=15-12', '--frames=0-450']:
+        run(film, direct, frames, fail=True)
+        run('render', ENTRY, 'Reel', native, '--native', frames, fail=True)
+        assert native.read_bytes() == direct.read_bytes()
+
+    entry = ENTRY.with_name('timing.tsx')
+    for mode, target in [('--native', native), ('--fast', direct)]:
+        run('render', entry, 'Timing', target, mode, '--frames=47-77')
+        inspect(target, 768, 432, 30, 31)
+    compare(native, direct)
+    still = folder / 'still.png'
+    run('still', entry, 'Timing', still, '--native', '--frame=67')
+    preview = folder / 'preview.png'
+    run('still', entry, 'Timing', preview, '--fast', '--frame=67')
+    compare(still, preview)
+    before = preview.read_bytes()
+    run('still', entry, 'Timing', preview, '--native', '--frame=90', fail=True)
+    assert preview.read_bytes() == before
+
+    cover = ENTRY.with_name('vector.tsx')
+    assert 'Cover 640x360 1fps 1 frames' in run('compositions', cover, '--native')
+    photo = folder / 'cover.jpg'
+    run('still', cover, 'Cover', photo, '--native')
+    run('still', cover, 'Cover', preview, '--fast')
+    compare(photo, preview)
 
 
 def check(folder):
@@ -92,6 +127,7 @@ def check(folder):
     run('export', film, project, fail=True)
     (project / 'node_modules').symlink_to(ROOT / 'bench/node_modules', target_is_directory=True)
     check_partial_render(project, native)
+    check_ranges(folder, project, film)
     invalid = json.loads(film.read_text())
     invalid['series'] = 'x' * 51
     result = subprocess.run([
@@ -116,6 +152,9 @@ registerRoot(() => <Composition id="Guest" component={Clip} {...metadata}
     run('render', guest, 'Guest', browser, '--log=error')
     inspect(browser, 640, 360, 24, 24)
     compare(project / 'Guest/clip.mp4', browser)
+    run('render', guest, 'Guest', native, '--native')
+    inspect(native, 640, 360, 24, 24)
+    compare(native, browser)
     print('Remotion compatibility checks passed')
 
 
