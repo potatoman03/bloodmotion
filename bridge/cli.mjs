@@ -51,7 +51,7 @@ async function main([command, input, ...args]) {
   const cwd = projectRoot(entry);
   const project = createRequire(join(cwd, 'package.json'));
   const positional = [];
-  if (command === 'render' || command === 'clip') {
+  if (command === 'render' || command === 'clip' || command === 'still') {
     const [id, output] = args.splice(0, 2);
     if (!id || !output || id.startsWith('-') || output.startsWith('-')) {
       throw new Error('Usage: bloodmotion ' + command + ' ENTRY ID OUTPUT [options]');
@@ -60,12 +60,18 @@ async function main([command, input, ...args]) {
     positional.push(id, resolve(output));
   }
   const options = normalizeOptions(args);
+  if (options.includes('--native') && options.includes('--fast')) {
+    throw new Error('Choose one renderer: --native or --fast');
+  }
   if (command === 'clip') {
-    if (options.some(option => option !== '--native' && !option.startsWith('--props='))) {
-      throw new Error('Clip accepts --props and --native only');
+    if (options.some(option => option !== '--native' && option !== '--fast' && !option.startsWith('--props='))) {
+      throw new Error('Clip accepts --props, --fast or --native');
     }
-    if (!options.includes('--native')) options.push('--codec=h264');
+    if (!options.includes('--native') && !options.includes('--fast')) options.push('--codec=h264');
     const {exportClip} = await import('./clip.mjs');
+    if (options.includes('--native')) {
+      return exportClip(positional[1], path => run(binary, ['render', entry, positional[0], path, ...options]));
+    }
     return exportClip(positional[1], path => execute({
       command: 'render', project, cwd, entry, positional: [positional[0], path], options,
     }));
@@ -76,7 +82,11 @@ async function main([command, input, ...args]) {
 async function execute({command, project, cwd, entry, positional, options}) {
   if (options.includes('--native')) {
     const {nativeProject} = await import('./native.mjs');
-    return nativeProject({binary, project, cwd, entry, positional, options});
+    return nativeProject({command, binary, planFd: Number(process.argv[3]), project, cwd, entry, positional, options});
+  }
+  if (options.includes('--fast')) {
+    const {fastProject} = await import('./fast.mjs');
+    return fastProject({command, project, cwd, entry, positional, options});
   }
   let cli;
   try {
@@ -92,7 +102,9 @@ async function execute({command, project, cwd, entry, positional, options}) {
 const args = JSON.parse(process.argv[2]);
 main(args).catch(error => {
   console.error('bloodmotion:', error.message);
-  if (args.includes('--native')) {
+  if (args.includes('--fast')) {
+    console.error('Retry without --fast for the project CLI and its configuration.');
+  } else if (args.includes('--native')) {
     console.error('Retry without --native for full Remotion rendering.');
   }
   process.exitCode = 1;

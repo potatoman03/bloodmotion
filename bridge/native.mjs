@@ -1,47 +1,61 @@
-import {existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join, resolve} from 'node:path';
 import {createRequire} from 'node:module';
 import {spawnSync} from 'node:child_process';
-import {drawBox, layout} from './layout.mjs';
-
-function readProps(options) {
-  const props = options.filter(arg => arg.startsWith('--props='));
-  if (props.length > 1 || options.length !== props.length + 1) {
-    throw new Error('Native mode accepts --props only');
-  }
-  const raw = props[0]?.slice(8) ?? '{}';
-  const parsed = JSON.parse(existsSync(raw) ? readFileSync(raw, 'utf8').replace(/^\uFEFF/, '') : raw);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Expected an input props object');
-  return parsed;
-}
+import {drawBox, layout, lineHeight, pixels} from './layout.mjs';
+import {mediaRuntime, renderMedia, saveStill} from './media.mjs';
+import {localDirectories} from './resolve.mjs';
+import {renderOptions, printComposition, resolveRange} from './options.mjs';
+import {vectorRuntime, transformBox} from './vector.mjs';
+import {classStyles} from './css.mjs';
+import {timing} from './timing.mjs';
 
 // Evaluate trusted project code in Node. Keep the project's React and Remotion math helpers.
-function loadProject({project, entry, cwd}, runtime) {
+async function loadProject({project, entry, cwd}, runtime) {
   let esbuild;
   try {
     esbuild = project('esbuild');
   } catch {
     throw new Error('Install esbuild in the Remotion project to use --native');
   }
-  const bundle = esbuild.buildSync({
+  const bundle = await esbuild.build({
     absWorkingDir: cwd, entryPoints: [entry], platform: 'node', format: 'cjs',
-    bundle: true, packages: 'external', write: false, logLevel: 'silent',
+    bundle: true, packages: 'external', write: false, outfile: 'bundle.js', logLevel: 'silent',
     jsx: 'automatic', jsxImportSource: 'bloodmotion-jsx',
+    plugins: [localDirectories, {
+      name: 'local-media',
+      setup(build) {
+        build.onResolve({filter: /\.(mp4|webm|mov|mp3|wav|ogg|m4a|flac|png|jpe?g|webp)$/i},
+          ({resolveDir, path}) => ({path: resolve(resolveDir, path), namespace: 'media'}));
+        build.onLoad({filter: /.*/, namespace: 'media'}, ({path}) => ({
+          contents: 'export default ' + JSON.stringify(path),
+        }));
+      },
+    }],
   });
-  if (bundle.outputFiles.length !== 1) throw new Error('External styles/assets require Remotion');
+  await esbuild.stop?.();
+  const script = bundle.outputFiles.find(file => file.path.endsWith('.js'));
+  const css = bundle.outputFiles.find(file => file.path.endsWith('.css'));
+  runtime.styles = classStyles(project, css?.text);
   const local = createRequire(entry);
   function load(name) {
     if (name === 'remotion') return runtime.remotion;
+    if (name === '@remotion/media') {
+      local.resolve(name + '/package.json');
+      const {Audio, Video} = runtime.media.api;
+      return {Audio, Video: ({objectFit, style, ...props}) =>
+        Video({...props, style: {...style, objectFit: objectFit ?? style?.objectFit}})};
+    }
     if (name === 'bloodmotion-jsx/jsx-runtime' || name === 'react/jsx-runtime') return runtime.jsx;
     return local(name);
   }
   const module = {exports: {}};
-  const evaluate = new Function('require', 'module', 'exports', bundle.outputFiles[0].text);
+  const evaluate = new Function('require', 'module', 'exports', script.text);
   evaluate(load, module, module.exports);
 }
 
-function makeRuntime(project, inputProps) {
+function makeRuntime(project, inputProps, muted) {
   const React = project('react');
   const {renderToStaticMarkup} = project('react-dom/server');
   const remotion = project('remotion');
@@ -59,57 +73,109 @@ function makeRuntime(project, inputProps) {
     return null;
   }
 
-  function Sequence({children, from = 0, durationInFrames, layout = 'absolute-fill', name, ...other}) {
-    const parent = React.useContext(Time);
-    if (Object.keys(other).length || !['absolute-fill', 'none'].includes(layout)) {
-      throw new Error('Unsupported Sequence options');
-    }
-    const frame = parent.frame - from;
-    const duration = Math.min(durationInFrames ?? Infinity, parent.duration - from);
-    if (frame < 0 || frame >= duration) return null;
-    return h(Time.Provider, {value: {frame, duration}}, children);
-  }
-
-  function Element({children, style = {}, fill = false, ...other}) {
-    if (Object.keys(other).length) throw new Error('Only inline style and children are supported');
-    const box = layout(React.useContext(Box), style, fill);
-    if (!box) return null;
+  function Element({children, className, style = {}, fill = false, heading = false, ...other}) {
+    if (Object.keys(other).length) throw new Error('Expected style, className and children on native elements');
+    const parent = React.useContext(Box);
+    style = runtime.styles(className, style);
     const items = React.Children.toArray(children);
     const strings = items.filter(item => typeof item === 'string' || typeof item === 'number');
-    if (strings.length && strings.length !== items.length) throw new Error('Mixed text and nested elements');
-    if (!fill && box.background !== null && style.height == null) throw new Error('Set an explicit rectangle height');
-    drawBox(commands, box, strings.join('').trim());
+    const fontFamily = style.fontFamily ?? parent.fontFamily;
+    const fontWeight = style.fontWeight ?? parent.fontWeight;
+    const systemFont = (fontFamily && fontFamily !== 'Geist') ||
+      (fontWeight != null && ![600, 650, 700, 'bold'].includes(fontWeight));
+    const unicode = strings.some(text => /[^ -~]/.test(text));
+    const rich = heading || (strings.length > 0 && (strings.length !== items.length || systemFont || unicode));
+    const bottomLabel = strings.length && style.bottom != null && style.top == null;
+    const styles = rich || bottomLabel ? {...style} : style;
+    let lineSize;
+    if (rich || bottomLabel) {
+      const size = pixels(style.fontSize ?? parent.size, parent.size);
+      // Inline runs share a baseline. A span's transform changes its paint,
+      // while its unscaled font size contributes to the line box.
+      lineSize = items.reduce((largest, item) => {
+        const fontSize = item.props?.style?.fontSize;
+        return fontSize == null ? largest : Math.max(largest, pixels(fontSize, size));
+      }, size);
+      if (!fill && styles.height == null && styles.inset == null &&
+          (style.top == null || style.bottom == null)) {
+        styles.height = lineHeight(lineSize);
+        if (heading && styles.bottom != null) styles.marginTop = -Math.round(size * 0.67);
+      }
+    }
+    const box = layout(parent, styles, fill);
+    if (!box) return null;
+    if (rich || box.transformed) {
+      transformBox(parent, box);
+      if (box.background) vectors.background(box);
+      if (rich || strings.length) {
+        vectors.inlineText(box, items, {...style, fontFamily, fontWeight}, heading, lineSize);
+        return null;
+      }
+    }
+    const hasHeight = style.height != null || style.inset != null || (style.top != null && style.bottom != null);
+    if (!fill && box.background !== null && !hasHeight) throw new Error('Set an explicit rectangle height');
+    if (!box.transformed) drawBox(commands, box, strings.join('').trim());
     if (strings.length) return null;
     return h(Box.Provider, {value: box}, children);
   }
 
   function nativeType(type) {
-    if (typeof type === 'string') {
-      if (type !== 'div' && type !== 'span') throw new Error('Unsupported native element <' + type + '>');
-      type = Element;
-    }
-    return type;
+    if (typeof type !== 'string') return type;
+    if (type === 'div' || type === 'span') return Element;
+    if (type === 'h1') return Heading;
+    return vectors.type(type);
   }
 
-  const runtime = project('react/jsx-runtime');
+  const vectors = vectorRuntime(React, Box, Time, renderToStaticMarkup, () => commands, Element);
+  const Heading = props => h(Element, {...props, heading: true});
+  const clock = timing(React, Time, Element);
+  function timed(Component) {
+    return ({from, durationInFrames, name, showInTimeline, trimBefore, playbackRate, loop,
+      freeze, hidden, ...props}) => h(clock.Sequence,
+      {from, durationInFrames, name, showInTimeline, trimBefore, playbackRate, loop, freeze, hidden},
+      h(Component, props));
+  }
+  const Interactive = {
+    Div: timed(Element), H1: timed(Heading),
+    withSchema: ({Component, wrapInSequence}) => wrapInSequence ? timed(Component) : Component,
+  };
+  const jsxRuntime = project('react/jsx-runtime');
+  const media = mediaRuntime({
+    React, Time, Box, Sequence: clock.Sequence, muted, draw: () => commands,
+    resolveStyle: (name, style) => runtime.styles(name, style), background: vectors.background,
+  });
+  const environment = () => ({
+    isStudio: false, isRendering: true, isClientSideRendering: false,
+    isPlayer: false, isReadOnlyStudio: false,
+  });
   const api = {
-    Composition, Sequence,
-    AbsoluteFill: props => h(Element, {...props, fill: true}),
+    ...media.api,
+    Composition, Interactive, ...clock,
+    Still: props => h(Composition, {...props, durationInFrames: 1, fps: 1}),
+    getRemotionEnvironment: environment,
+    useRemotionEnvironment: environment,
+    useCurrentScale: () => 1,
+    AbsoluteFill: timed(props => h(Element, {...props, fill: true})),
     Folder: ({children}) => children,
     registerRoot: component => {
       if (root) throw new Error('Duplicate registerRoot()');
       root = component;
     },
     useCurrentFrame: () => React.useContext(Time).frame,
-    useVideoConfig: () => ({...config, durationInFrames: React.useContext(Time).duration}),
+    useVideoConfig: () => {
+      const {duration, width, height} = React.useContext(Time);
+      return {...config, durationInFrames: duration, width, height};
+    },
     getInputProps: () => inputProps,
     interpolate: remotion.interpolate, spring: remotion.spring, Easing: remotion.Easing,
+    measureSpring: remotion.measureSpring,
     random: remotion.random, interpolateColors: remotion.interpolateColors,
   };
-  return {
+  const runtime = {
+    media,
     jsx: {
-      jsx: (type, props, key) => runtime.jsx(nativeType(type), props, key),
-      jsxs: (type, props, key) => runtime.jsxs(nativeType(type), props, key),
+      jsx: (type, props, key) => jsxRuntime.jsx(nativeType(type), props, key),
+      jsxs: (type, props, key) => jsxRuntime.jsxs(nativeType(type), props, key),
       Fragment: React.Fragment,
     },
     remotion: new Proxy(api, {
@@ -122,20 +188,24 @@ function makeRuntime(project, inputProps) {
     }),
     discover() {
       if (!root) throw new Error('Missing registerRoot()');
-      if (renderToStaticMarkup(h(root))) throw new Error('Unsupported content outside Composition');
+      if (renderToStaticMarkup(h(root)).trim()) throw new Error('Unsupported content outside Composition');
       return compositions;
     },
     draw(composition, frame) {
       config = composition;
       commands = [];
-      const time = {frame, duration: config.durationInFrames};
-      const box = {x: 0, y: 0, width: config.width, height: config.height, color: 0, size: 16, alpha: 255};
+      media.begin(frame);
+      const time = {frame, duration: config.durationInFrames, rate: 1, width: config.width, height: config.height};
+      const box = {x: 0, y: 0, width: config.width, height: config.height,
+        screenWidth: config.width, screenHeight: config.height, color: 0, size: 16, alpha: 255};
       const markup = renderToStaticMarkup(h(Time.Provider, {value: time},
         h(Box.Provider, {value: box}, h(config.component, config.props))));
-      if (markup) throw new Error('Unsupported DOM output');
+      if (markup.trim()) throw new Error('Unsupported DOM output');
+      media.end();
       return commands;
     },
   };
+  return runtime;
 }
 
 async function resolveComposition(item, inputProps) {
@@ -155,19 +225,40 @@ async function resolveComposition(item, inputProps) {
   return config;
 }
 
+// The parent owns an anonymous temporary file. Write the declared frame
+// count followed by newline-delimited batches, bounding both JSON heaps.
+function writePlan(fd, runtime, config, first, last) {
+  const {width, height, fps} = config;
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(last - first + 1);
+  writeFileSync(fd, header);
+  const batchSize = 32;
+  for (let start = first; start <= last; start += batchSize) {
+    const frames = [];
+    const end = Math.min(start + batchSize, last + 1);
+    for (let i = start; i < end; i++) frames.push(runtime.draw(config, i));
+    writeFileSync(fd, JSON.stringify({width, height, fps, frames}) + '\n');
+  }
+}
+
 export async function nativeProject(ctx) {
   const [id, output] = ctx.positional;
-  if (output && !output.endsWith('.mp4')) throw new Error('Native output must end in .mp4');
-  const inputProps = readProps(ctx.options);
+  const still = ctx.command === 'still';
+  if (still) {
+    if (!/\.(?:png|jpe?g)$/.test(output)) throw new Error('Use a PNG or JPEG output path');
+  } else if (output && !output.endsWith('.mp4')) {
+    throw new Error('Native output must end in .mp4');
+  }
+  const {inputProps, frameRange, settings} = renderOptions(ctx.options, '--native', ctx.command);
   // Match the working directory of the project's CLI for relative asset reads.
   process.chdir(ctx.cwd);
-  const runtime = makeRuntime(ctx.project, inputProps);
-  loadProject(ctx, runtime);
+  const runtime = makeRuntime(ctx.project, inputProps, settings.muted || still);
+  await loadProject(ctx, runtime);
   const compositions = runtime.discover();
   if (!id) {
     for (const item of compositions.values()) {
       const config = await resolveComposition(item, inputProps);
-      console.log(item.id, config.width + 'x' + config.height, config.fps + 'fps', config.durationInFrames + ' frames');
+      printComposition(config);
     }
     return;
   }
@@ -177,23 +268,30 @@ export async function nativeProject(ctx) {
   // Projects exported before the rename use the original adapter property.
   const adapter = config.component?.bloodmotionTimeline ?? config.component?.splitframeTimeline;
   const timeline = adapter?.(config.props);
+  const [first, last] = resolveRange(frameRange ?? (still ? [0, 0] : undefined), durationInFrames);
+  if (!timeline) {
+    writePlan(ctx.planFd, runtime, config, first, last);
+    if (still || runtime.media.tracks.length) {
+      return renderMedia(ctx, runtime.media, config, first, last);
+    }
+    return;
+  }
+
+  const length = timeline.scenes.reduce((sum, scene) => sum + scene.frames, 0);
+  if (width !== 1280 || height !== 720 || fps !== 30 || durationInFrames !== length) {
+    throw new Error('Bloodmotion timelines require matching duration and 1280x720 at 30fps');
+  }
   const dir = mkdtempSync(join(tmpdir(), 'bloodmotion-'));
   try {
     const path = join(dir, 'input.json');
-    if (timeline) {
-      const length = timeline.scenes.reduce((sum, scene) => sum + scene.frames, 0);
-      if (width !== 1280 || height !== 720 || fps !== 30 || durationInFrames !== length) {
-        throw new Error('Bloodmotion timelines require matching duration and 1280x720 at 30fps');
-      }
-      writeFileSync(path, JSON.stringify(timeline));
-    } else {
-      const frames = Array.from({length: durationInFrames}, (_, i) => runtime.draw(config, i));
-      writeFileSync(path, JSON.stringify({width, height, fps, frames}));
-    }
-    const args = timeline ? [path, output] : ['--frame-plan', path, output];
+    writeFileSync(path, JSON.stringify(timeline));
+    const target = still ? join(dir, 'frame.mp4') : output;
+    const args = [path, target];
+    if (still || frameRange) args.push('--frames=' + first + '-' + last);
     const result = spawnSync(ctx.binary, args, {stdio: 'inherit'});
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
+    if (still && result.status === 0) saveStill(target, output);
   } finally {
     rmSync(dir, {recursive: true, force: true});
   }

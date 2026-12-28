@@ -1,4 +1,4 @@
-"""Integration checks for both Remotion paths. Run after npm ci --prefix bench."""
+"""Integration checks for Remotion and native rendering. Run after npm ci --prefix bench."""
 import json
 import subprocess
 import tempfile
@@ -32,6 +32,105 @@ def compare(first, second):
     score = float(result.stderr.rsplit('All:', 1)[1].split()[0])
     print('Full-video SSIM', score, flush=True)
     assert score > 0.97
+    return score
+
+
+def check_partial_render(project, output):
+    # Throw after a complete batch has been written to the plan.
+    entry = project / 'failure.jsx'
+    entry.write_text("""import {AbsoluteFill, Composition, registerRoot, useCurrentFrame} from 'remotion';
+function LateError() {
+  if (useCurrentFrame() === 50) throw new Error('late frame error');
+  return <AbsoluteFill style={{background: '#cc5511'}} />;
+}
+registerRoot(() => <Composition id="LateError" component={LateError}
+  width={320} height={180} fps={30} durationInFrames={67} />);
+""")
+    before = output.read_bytes()
+    assert 'late frame error' in run('render', entry, 'LateError', output, '--native', fail=True)
+    assert output.read_bytes() == before
+    assert not list(output.parent.glob(output.name + '.tmp.*'))
+
+
+def check_grouped_labels(project):
+    entry = project / 'labels.jsx'
+    (project / 'labels.css').write_text('.card { background: #dd1111; }')
+    entry.write_text("""import {AbsoluteFill, Composition, Loop, Sequence, Series, registerRoot} from 'remotion';
+import './labels.css';
+function Label() {
+  const active = Loop.useLoop()?.iteration === 2;
+  return <AbsoluteFill className="card" style={{backgroundColor: active ? '#122293' : '#11aa11'}}>
+    <div style={{position: 'absolute', bottom: 80, fontSize: 32}}>Label</div>
+    <div style={{fontFamily: 'Arial'}}>
+      <span style={{position: 'absolute', top: 20, bottom: 20}}>
+        Title <span style={{fontSize: 36}}>BIG</span>
+      </span>
+      <span style={{position: 'absolute', top: 20, bottom: 20, left: 180,
+        display: 'flex', alignItems: 'center'}}>Center</span>
+    </div>
+  </AbsoluteFill>;
+}
+const Scene = () => <Series><>
+  <Series.Sequence durationInFrames={2}><AbsoluteFill /></Series.Sequence>
+  <Series.Sequence durationInFrames={12}>
+    <Loop durationInFrames={12}><Sequence loop durationInFrames={4}><Label /></Sequence></Loop>
+  </Series.Sequence>
+</></Series>;
+registerRoot(() => <Composition id="Labels" component={Scene}
+  width={320} height={180} fps={24} durationInFrames={14} />);
+""")
+    # Compare the blue background and text bounds directly. The two paths
+    # use different default fonts for the bottom label.
+    baselines = []
+    for mode in ('native', 'fast'):
+        image = project / (mode + '.png')
+        run('still', entry, 'Labels', image, '--' + mode, '--frame=11')
+        rgb = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', image,
+                                       '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-'])
+        assert all(abs(a - b) < 5 for a, b in zip(rgb[:3], (18, 34, 147)))
+        blue = rgb[2::3]
+        rows = [y for y in range(180) if min(blue[y*320:y*320+160]) < 60]
+        centered = [y for y in range(180) if min(blue[y*320+160:(y+1)*320]) < 60]
+        assert abs((min(centered) + max(centered)) / 2 - 90) <= 4
+        title = [y for y in rows if y < 62]
+        assert 23 <= min(title) <= 31 and 50 <= max(title) <= 56
+        assert 85 <= max(rows) <= 100
+        baselines.append(max(rows))
+    assert abs(baselines[0] - baselines[1]) <= 4
+
+
+def check_ranges(folder, project, film):
+    direct = folder / 'direct.mp4'
+    native = folder / 'range.mp4'
+    run(film, direct, '--frames=103-140')
+    run('render', project / 'index.jsx', 'Bloodmotion', native, '--native', '--frames=103-140')
+    inspect(direct, 1280, 720, 30, 38)
+    assert native.read_bytes() == direct.read_bytes()
+    for frames in ['--frames=15-12', '--frames=0-450']:
+        run(film, direct, frames, fail=True)
+        run('render', ENTRY, 'Reel', native, '--native', frames, fail=True)
+        assert native.read_bytes() == direct.read_bytes()
+
+    entry = ENTRY.with_name('timing.tsx')
+    for mode, target in [('--native', native), ('--fast', direct)]:
+        run('render', entry, 'Timing', target, mode, '--frames=47-77')
+        inspect(target, 768, 432, 30, 31)
+    compare(native, direct)
+    still = folder / 'still.png'
+    run('still', entry, 'Timing', still, '--native', '--frame=67')
+    preview = folder / 'preview.png'
+    run('still', entry, 'Timing', preview, '--fast', '--frame=67')
+    compare(still, preview)
+    before = preview.read_bytes()
+    run('still', entry, 'Timing', preview, '--native', '--frame=90', fail=True)
+    assert preview.read_bytes() == before
+
+    cover = ENTRY.with_name('vector.tsx')
+    assert 'Cover 640x360 1fps 1 frames' in run('compositions', cover, '--native')
+    photo = folder / 'cover.jpg'
+    run('still', cover, 'Cover', photo, '--native')
+    run('still', cover, 'Cover', preview, '--fast')
+    compare(photo, preview)
 
 
 def check(folder):
@@ -48,13 +147,24 @@ def check(folder):
     assert 'Unsupported' in run('render', ENTRY, 'BrowserOnly', native, '--native', fail=True)
     assert 'Unknown composition' in run('render', ENTRY, 'Missing', native, '--native', fail=True)
     assert native.read_bytes() == before
+    native_clip = folder / 'NativeGuest'
+    run('clip', ENTRY, 'Reel', native_clip, '--native', '--props', props)
+    assert (native_clip / 'clip.mp4').read_bytes() == before
     clip = folder / 'Guest'
     run('clip', ENTRY, 'BrowserOnly', clip, '--native', fail=True)
     assert not clip.exists()
     run('clip', ENTRY, 'BrowserOnly', clip)
     run('clip', ENTRY, 'BrowserOnly', clip, fail=True)
     inspect(clip / 'clip.mp4', 640, 360, 30, 30)
-    run('render', ENTRY, 'Square', native, '--native')
+    # Match Node's lexical path resolution even if a symlink precedes '..'.
+    nested = folder / 'other' / 'nested'
+    nested.mkdir(parents=True)
+    link = folder / 'link'
+    link.symlink_to(nested)
+    protected = nested.parent / native.name
+    protected.write_bytes(b'original')
+    run('render', ENTRY, 'Square', link / '..' / native.name, '--native')
+    assert protected.read_bytes() == b'original'
     inspect(native, 720, 720, 30, 60)
 
     # Use the same dependencies as bench without another network install.
@@ -63,6 +173,16 @@ def check(folder):
     run('export', film, project)
     run('export', film, project, fail=True)
     (project / 'node_modules').symlink_to(ROOT / 'bench/node_modules', target_is_directory=True)
+    check_partial_render(project, native)
+    check_grouped_labels(project)
+    check_ranges(folder, project, film)
+    invalid = json.loads(film.read_text())
+    invalid['series'] = 'x' * 51
+    result = subprocess.run([
+        ROOT / 'bloodmotion', 'render', project / 'index.jsx', 'Bloodmotion', browser,
+        '--native', '--props', json.dumps({'film': invalid}),
+    ], capture_output=True)
+    assert result.returncode == 2, result.stderr
     run(film, native)
     run('render', project / 'index.jsx', 'Bloodmotion', browser, '--native')
     assert native.read_bytes() == browser.read_bytes()
@@ -80,6 +200,9 @@ registerRoot(() => <Composition id="Guest" component={Clip} {...metadata}
     run('render', guest, 'Guest', browser, '--log=error')
     inspect(browser, 640, 360, 24, 24)
     compare(project / 'Guest/clip.mp4', browser)
+    run('render', guest, 'Guest', native, '--native')
+    inspect(native, 640, 360, 24, 24)
+    compare(native, browser)
     print('Remotion compatibility checks passed')
 
 

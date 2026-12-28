@@ -29,22 +29,27 @@ def sample_tree(parent):
     return total
 
 
-def render(name, command):
-    out = BUILD / (name + ".mp4")
-    out.unlink(missing_ok=True)
+def timed(command, interval=0.05, cwd=BENCH):
     start = time.perf_counter()
-    process = subprocess.Popen([*command, out], cwd=BENCH)
+    process = subprocess.Popen(command, cwd=cwd)
     parent = psutil.Process(process.pid)
     peak = 0
     while process.poll() is None:
         peak = max(peak, sample_tree(parent))
         try:
-            process.wait(timeout=0.05)
+            process.wait(timeout=interval)
         except subprocess.TimeoutExpired:
             pass
     elapsed = time.perf_counter() - start
     if process.returncode:
-        raise RuntimeError(f"{name} failed with exit {process.returncode}")
+        raise subprocess.CalledProcessError(process.returncode, command)
+    return {"seconds": round(elapsed, 3), "peak_pss_mib": round(peak / 2**20, 1)}
+
+
+def render(name, command):
+    out = BUILD / (name + ".mp4")
+    out.unlink(missing_ok=True)
+    result = timed([*command, out])
     probe = subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json",
         "-show_entries", "stream=width,height,nb_frames,codec_name,r_frame_rate", out
@@ -52,7 +57,6 @@ def render(name, command):
     stream = json.loads(probe)["streams"][0]
     assert stream["codec_name"] == "h264" and stream["r_frame_rate"] == "30/1"
     assert (stream["width"], stream["height"], int(stream["nb_frames"])) == (1280, 720, FRAMES)
-    result = {"seconds": round(elapsed, 3), "peak_pss_mib": round(peak / 2**20, 1)}
     print(name, result, flush=True)
     return result
 

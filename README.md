@@ -1,8 +1,8 @@
 # Bloodmotion
 
-[Download for Linux x86-64](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-linux-x86_64-v0.2.0.zip) · [Launch video](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-launch.mp4)
+[Download v0.2.0 for Linux x86-64](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-linux-x86_64-v0.2.0.zip) · [Launch video](https://github.com/potatoman03/bloodmotion/releases/download/v0.2.0/Bloodmotion-launch.mp4)
 
-**100 MP4s in 44.46 seconds.** Eight parallel exports on an 8-vCPU Linux VM, each a different 15-second 720p chart. All 45,000 frames decoded successfully. [Reproduce the stress test](#batch-stress-test)
+**Five minutes of 4K60 in 2 min 8 s.** The native renderer exported 18,000 frames of animated charts with 90.1 MiB sampled peak process-tree memory on an 8-vCPU Linux VM. [Reproduce the stress test](#five-minute-4k-stress-test)
 
 Render existing Remotion projects, move clips between projects or turn a JSON timeline into a silent 1280 × 720, 30 fps H.264 MP4. The Linux x86-64 executable includes the font, video encoder and muxer. It uses the system C and math libraries. Tested on Ubuntu 22.04 with an x86-64-v3 CPU.
 
@@ -23,19 +23,31 @@ Use Node.js 22 and keep the extracted directory together for the project command
 
 **Default mode** runs the project's own Remotion CLI from the nearest package root, preserving its configuration, browser, styles, assets, codecs and hooks. It uses the project's rendering pipeline and performance. Entry, output and props-file paths resolve from your working directory. Other flags are passed through to Remotion, including `--frames` and `--concurrency`. Tested with Remotion 4.0.550 and 4.0.551.
 
-**Native mode** samples React frames in Node and draws them in the Blood/C renderer without Chrome. Install `esbuild` in the target project if needed. The included multi-file TSX example uses the same source for either path.
+**Fast mode** uses esbuild, one Chrome instance for composition discovery and rendering, and the project's Remotion renderer. It supports imported stylesheets, public assets, local media imports and browser APIs. Install `esbuild` alongside the project's Remotion packages. This path uses internal Studio entry points tested with 4.0.550 and 4.0.551. Use default mode for custom webpack loaders, Remotion CLI configuration and other versions.
+
+**Native mode** evaluates React in Node with esbuild and draws supported frames in Blood and C without Chrome. Both optional modes work with `compositions`, `render`, `still` and `clip`. The source build contains these changes. The v0.2.0 download predates fast mode and the extended native renderer.
 
 ```sh
 npm ci --prefix bench
 ./bloodmotion compositions bench/fixture/index.tsx --native
 ./bloodmotion render bench/fixture/index.tsx Reel reel.mp4 --native --props='{"title":"One take.","seconds":5}'
-./bloodmotion render bench/fixture/index.tsx Square square.mp4 --native
+./bloodmotion render bench/fixture/timing.tsx Timing cut.mp4 --fast --frames=47-77
+./bloodmotion still bench/fixture/timing.tsx Timing preview.png --native --frame=67
+./bloodmotion still bench/fixture/vector.tsx Cover cover.jpg --fast
+./bloodmotion examples/race.json sample.mp4 --frames=103-140
 ```
 
-- The native adapter supports local JS, JSX, TS and TSX imports, synchronous React components, `registerRoot`, `Folder`, `Composition`, `defaultProps`, JSON input props, `calculateMetadata`, `Sequence`, `useCurrentFrame`, `useVideoConfig`, `spring` and `interpolate`.
-- Use `AbsoluteFill`, absolutely positioned rectangles and single-line text in divs or spans. Inline styles include pixel/percentage dimensions, left/top, solid backgrounds, colors, font size, simple centering, opacity and translation along one axis. Text uses the embedded Geist face. Placement, blending and font metrics are approximate.
-- Native TSX outputs silent MP4 at even dimensions from 16 to 4096 pixels per side, 1–120 integer fps and up to 18,000 frames. It builds an in-memory drawing plan, so memory scales with the number of frames and elements.
-- Use the default path for external CSS, normal document flow, DOM effects, custom fonts, SVG, audio, images, video or arbitrary Remotion APIs. Native mode reports many unsupported constructs, but server-rendered React can also omit browser-only behavior. Compare a preview before relying on visual fidelity.
+Frame numbers start at zero. Ranges include both endpoints. Stills default to frame zero and accept PNG or JPEG. Both optional modes accept `--props` as a JSON object or file and `--muted` on video renders. Fast mode accepts `--scale` for renders and stills, plus `--concurrency`, `--crf` and `--x264-preset` for renders. Its H.264 defaults are CRF 18, veryfast and up to four workers. It sets 128 MiB and 64 MiB budgets for off-thread video and media caches respectively. Total memory includes Chrome, bundling, encoding and other processes.
+
+### Native compatibility
+
+- **Projects and timing.** Local JS, JSX, TS and TSX imports, synchronous React components, `registerRoot`, `Folder`, `Composition`, `Still`, default props, `calculateMetadata`, `useCurrentFrame`, `useVideoConfig`, `spring`, `interpolate`, `Sequence`, `Series`, `Loop` and `Freeze`. Sequences support offsets, trims, loops and playback rates. The Hello World starter uses the supported `Interactive.Div`, `Interactive.H1` and `Interactive.withSchema` wrappers.
+- **Layout.** Use `AbsoluteFill` and absolute positioning, pixel or percentage lengths, simple centering, opacity, rounded corners, solid colors, two-stop linear gradients, translation, rotation and uniform scaling. Imported CSS needs `postcss` in the project and supports simple class selectors with inline overrides.
+- **Graphics.** Plain single-line ASCII text uses embedded Geist. Styled text, system fonts, transformed boxes and SVG use the system's librsvg 2.46+ and Cairo (Ubuntu package `librsvg2-2`). SVG supports common primitives, paths, groups, gradients and text. Font availability, spacing, antialiasing and blending affect fidelity.
+- **Media.** Install FFmpeg with ffprobe for local media and FFmpeg for stills. Use local imports or `staticFile` for `Img`, `Audio`, `Video`, `Html5Audio`, `Html5Video` and `OffthreadVideo`. The adapter also handles basic `Audio` and `Video` imports from `@remotion/media`. Use even display dimensions up to 4096, `contain`, `cover` or `fill`, integer trims, normal playback speed and constant volume. Match video spans to the available footage. Native mode supports eight simultaneous visual layers and 64 total media spans. Separate appearances, resizes or cuts can create additional spans. Sequential clips share decoder pipes and frame buffers. For adjacent small video clips up to 720p by area, a second decoder can prepare the next cut while the first is encoding. Audio mixes to stereo AAC at 48 kHz.
+- **Resources.** Native compositions support even dimensions from 16 to 4096 on each axis, 1–120 integer fps and up to 18,000 frames. Node writes batches of 32 frame plans to an anonymous temporary file under the system temp directory. Disk usage grows with drawing commands. For ordinary graphics Node exits before x264 starts. Media renders keep Node active while FFmpeg streams decoded frames directly to the native process. Stills use a single raw I420 frame for TSX or a one-frame encode for exported JSON timelines.
+
+Use a browser path for normal document flow, complex selectors, DOM effects, remote media and unsupported APIs. Native mode reports many unsupported constructs. React server rendering can silently omit browser behavior, so check a representative frame before a long export.
 
 ## Move a composition to another Remotion project
 
@@ -60,7 +72,7 @@ import {Clip, metadata, framesAt} from './Guest';
 </Sequence>
 ```
 
-The receiving project uses its own Remotion installation and MP4 bundler support. The component uses `OffthreadVideo`, so render the receiving project in default mode. The clip contains the rendered picture and any rendered audio. Change layers or props in the source project and export a new clip to update it. For supported TSX, pass `--native` when creating the clip for silent output without Chrome.
+The receiving project uses its own Remotion installation and MP4 bundler support. The component uses `OffthreadVideo` and works with the browser paths or native local media support. The clip contains the rendered picture and any rendered audio. Change layers or props in the source project and export a new clip to update it. Add `--native` or `--fast` to select the clip renderer.
 
 ## Export an editable Bloodmotion timeline
 
@@ -102,9 +114,11 @@ blood lint
 
 Blood handles JSON decoding, validation, timeline sampling, typography placement, chart geometry, easing and transitions. The Canvas service calls C for I420 rasterization, text masks, x264 encoding and minimp4 output. Direct JSON rendering runs in a single process. The optional project bridge starts Node.js.
 
+The current encoder uses integer motion search, fixed frame timing and direct I420 drawing. Up to 1920 × 1080 pixels by area, it uses three frame threads and CRF 18. Larger renders share one frame across six slice threads, disable scene-cut detection and use fixed QP 14. This reduces x264 analysis memory and can increase output size.
+
 ## Reproduce the comparison
 
-The benchmark needs Linux, Node 22, npm, Python 3.12, psutil, FFmpeg with ffprobe and Remotion's Chrome Headless Shell. After installing the benchmark dependencies, run `python3 bench/compat.py` to check both project rendering paths, input overrides, unsupported features, clip transfer, export and a byte-for-byte native round trip.
+The benchmark needs Linux, Node 22, npm, Python 3.12, psutil, FFmpeg with ffprobe and Remotion's Chrome Headless Shell. After installing the benchmark dependencies, run `python3 bench/compat.py` to check all three project rendering paths, input overrides, unsupported features, clip transfer, export and a byte-for-byte native round trip.
 
 ```sh
 npm ci --prefix bench
@@ -114,7 +128,7 @@ python3 bench/measure.py
 ffmpeg -i build/Bloodmotion.mp4 -i build/Remotion.mp4 -lavfi ssim -f null -
 ```
 
-The two implementations read the same 450-frame timeline and use the same Geist instance, composition, colors and animation formulas. Remotion 4.0.550 uses a React canvas with concurrency 4. Both use H.264 CRF 18 and the veryfast preset. Bloodmotion uses four encoder threads, disables B-frames, lookahead and macroblock-tree rate control, and renders directly into I420. The encoding pipelines differ. The final measured pair scored 0.9952 SSIM with FFmpeg and occupied about 651 KiB and 421 KiB respectively.
+The two implementations read the same 450-frame timeline and use the same Geist instance, composition, colors and animation formulas. Remotion 4.0.550 uses a React canvas with concurrency 4. The original v0.2.0 comparison used H.264 CRF 18 and the veryfast preset for both renderers, with four encoder threads in Bloodmotion. The final measured pair scored 0.9952 SSIM with FFmpeg and occupied about 651 KiB and 421 KiB respectively.
 
 On an 8-vCPU Intel Xeon Linux VM, one warm-up per program preceded three alternating runs. Each timing starts at CLI launch and ends at exit, including setup, bundling where applicable, rendering and encoding. Memory is the highest observed sum of process-tree proportional set size (PSS), with a 50 ms wait between samples. Sampling can miss short peaks. These are medians for this template and machine.
 
@@ -124,6 +138,59 @@ On an 8-vCPU Intel Xeon Linux VM, one warm-up per program preceded three alterna
 | Remotion | 12.328 s | 1,247.6 MiB |
 
 The measurements were collected before the project was renamed to Bloodmotion. The renamed build produced a byte-identical MP4 on the chart workload. These figures apply to the direct JSON renderer on this workload. The Remotion bridge has separate costs. Raw results are in `bench/results.json`. A new run writes both MP4s and `build/results.json`.
+
+## Remotion project benchmarks
+
+Run each command from the repository root after installing the dependencies above. The default fixture generates a local MP4, PNG and WAV and combines them with CSS, a rotated video layer, vector animation and text. The tracks fixture tests timed sound, motion, portrait orientation, frame ranges, muting and a corrupted asset. Cuts uses twelve sequential clips at alternating sizes with a continuous image overlay.
+
+```sh
+python3 bench/compare.py --native
+python3 bench/compare.py --native --tracks
+python3 bench/compare.py --native --cuts
+python3 bench/compare.py --native --entry bench/fixture/timing.tsx --id Timing
+python3 bench/compare.py --native --entry bench/fixture/vector.tsx --id Vector
+python3 bench/compare.py --native --entry ../template-helloworld/src/index.ts --id HelloWorld
+```
+
+Omit `--native` to compare only the browser paths. The last example requires a separate [Hello World project](https://github.com/remotion-dev/template-helloworld) with dependencies installed. Each command overwrites `build/comparison.json` with timings, process-tree PSS, stream metadata, decoded hashes and native video SSIM. The script runs one warm-up followed by three trials per mode, reversing the order each trial. It compares decoded video and audio hashes between the two browser paths. Native video uses a different rasterizer and encoder. The audio fixtures check decoded tone frequency, level and timing with tolerance for AAC padding.
+
+Medians on the 8-vCPU Linux VM, with 50 ms between process-tree PSS samples. HelloWorld used Remotion 4.0.551 and the other fixtures used 4.0.550. The two browser paths used concurrency four, CRF 18 and the veryfast preset. All six pairs had identical decoded video hashes and both projects with sound also had matching decoded audio hashes. The final column compares native frames to the Remotion CLI, with 1.0 indicating identical images.
+
+| Project | Remotion | Bloodmotion fast | Bloodmotion native | Native SSIM |
+| --- | ---: | ---: | ---: | ---: |
+| HelloWorld | 5.332 s / 1,292.0 MiB | 4.301 s / 954.7 MiB | 1.905 s / 68.9 MiB | 0.9938 |
+| Media | 5.587 s / 1,251.5 MiB | 2.290 s / 775.7 MiB | 1.059 s / 126.6 MiB | 0.9941 |
+| Tracks | 5.782 s / 1,331.8 MiB | 2.085 s / 724.4 MiB | 0.514 s / 111.4 MiB | 0.9972 |
+| Timing | 5.035 s / 1,025.9 MiB | 2.003 s / 490.2 MiB | 0.400 s / 63.0 MiB | 0.9951 |
+| Vector | 4.706 s / 1,003.3 MiB | 1.450 s / 452.0 MiB | 0.399 s / 63.0 MiB | 0.9937 |
+| Cuts | 6.364 s / 1,458.9 MiB | 2.569 s / 852.2 MiB | 1.291 s / 110.4 MiB | 0.9958 |
+
+## Five-minute 4K stress test
+
+Build from source and install the benchmark dependencies above. The native TSX fixture animates 32 bars, a progress line, changing colors and a frame counter at 3840 × 2160. Each run renders five minutes of silent H.264 video, checks timing and dimensions with ffprobe, then decodes and counts every frame with FFmpeg.
+
+```sh
+python3 bench/uhd.py --fps 30
+python3 bench/uhd.py --fps 60
+python3 bench/uhd.py --remotion --fps 60
+```
+
+Pass `--binary /path/to/bloodmotion` to test another build with its own adjacent bridge. Use `--output build/baseline.mp4` to retain that video for comparison. The script writes a JSON result beside each MP4.
+
+| Build | FPS | Decoded frames | Export time | Sampled peak PSS | MP4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v0.2.0 | 30 | 9,000 | 183.546 s | 628.0 MiB | 28.2 MB |
+| Source | 30 | 9,000 | 56.712 s | 81.5 MiB | 45.1 MB |
+| Native | 60 | 18,000 | 128.117 s | 90.1 MiB | 78.5 MB |
+| Remotion 4.0.550 | 60 | 18,000 | 1,493.641 s | 3,201.0 MiB | 29.8 MB |
+
+These are single CLI runs on an 8-vCPU Intel Xeon Linux VM. The timer includes React evaluation and MP4 encoding. Verification runs after the timer stops. Memory is the highest sampled sum of process-tree PSS with a 100 ms wait between samples. PSS excludes temporary file storage and sampling can miss brief peaks. Drawing plans used about 26 MB of temporary space at 30 fps and 51 MB at 60 fps. FFmpeg measured 0.99986 mean SSIM across all 9,000 frame pairs against v0.2.0.
+
+The 60 fps runs used different encoder settings. Bloodmotion used fixed QP 14 and Remotion used CRF 18, veryfast and four workers. Development checks shared the VM during part of the Remotion run, which can increase its elapsed time. Earlier native runs took 125.556 s, 146.056 s and 141.386 s and produced byte-identical files. Across all 18,000 frames the native video scored 0.98625 mean SSIM against Remotion. The fixture leaves the typeface unspecified, so Chrome used a serif face while Bloodmotion drew embedded Geist. The frame counter and title show the difference.
+
+```sh
+ffmpeg -xerror -i build/remotion-60.mp4 -i build/uhd-60.mp4 -lavfi ssim -f null -
+```
 
 ## Batch stress test
 
